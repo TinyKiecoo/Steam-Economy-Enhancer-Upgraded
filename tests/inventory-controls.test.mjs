@@ -31,6 +31,9 @@ async function inventory(t, settings = {}, config = {}) {
     });
     t.after(() => dom.window.close());
     const w = dom.window;
+    if (config.header) {
+        w.document.querySelector('#global_action_menu').innerHTML = config.header;
+    }
     w.document.documentElement.lang = config.language || '';
     w.g_strLanguage = config.steamLanguage;
     const $ = jquery(w);
@@ -113,6 +116,17 @@ test('mandatory bulk sell stays visible and changes disabled state on selection 
     assert.equal(button.title, 'Select at least one item to sell in bulk');
     assert.notEqual(app.w.getComputedStyle(button).display, 'none');
     assert.deepEqual(app.errors, []);
+});
+
+test('inventory settings stay outside the Install Steam button wrapper', async t => {
+    const app = await inventory(t, {}, { header: '<div id="install-wrapper"><a href="https://store.steampowered.com/about/">Install Steam</a></div><button>Account</button>' });
+    const entry = app.w.document.querySelector('#see_settings');
+    assert.equal(entry.nextElementSibling.id, 'install-wrapper');
+    app.$('#see_settings a').trigger('click');
+    const modal = app.w.document.querySelector('.newmodal');
+    modal.querySelector('#SETTING_MIN_NORMAL_PRICE').value = '0.12';
+    app.save();
+    assert.equal(app.w.localStorage.getItem('SETTING_MIN_NORMAL_PRICE'), '0.12');
 });
 
 test('every optional action has a persisted checkbox and selection cannot reveal a disabled action', async t => {

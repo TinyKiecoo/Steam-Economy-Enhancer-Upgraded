@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.1
+// @version            7.8.5
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -127,6 +127,8 @@
     }
     //#endregion
 
+    injectSettingsStyles();
+
     // The SSR market has neither the legacy DOM nor GetCurrencyCode/g_rgWalletInfo.
     // Keep its initialization ahead of all code which requires those globals.
     if (location.pathname.startsWith('/market')) {
@@ -163,6 +165,8 @@
             Underpriced: ['价格偏低', 'Заниженная цена'],
             'Fair price': ['价格适中', 'Справедливая цена'],
             'Price not checked': ['价格尚未检查', 'Цена не проверена'],
+            'This item has no order book.': ['此物品没有买卖订单簿。', 'Для этого предмета нет книги заявок.'],
+            'No order book; skipped': ['无买卖订单簿；已跳过', 'Нет книги заявок; пропущено'],
             'Calculated price: {p0} · {p1}': ['计算价格：{p0} · {p1}', 'Расчётная цена: {p0} · {p1}'],
             'SEE settings': ['SEE 设置', 'Настройки SEE'],
             'Save settings': ['保存设置', 'Сохранить настройки'],
@@ -1596,9 +1600,18 @@
         function priceIdentity(row) {
             const parts = new URL(row.href, location.origin).pathname.split('/');
             const appid = Number(row.description.appid || parts[3]);
-            const name = row.description.market_hash_name || decodeURIComponent(parts[4] || '');
+            const describedName = row.description.market_hash_name || row.description.market_bucket_id;
+            const name = describedName || decodeURIComponent(parts[4] || '');
             const currency = Number(row.currency) >= 2000 ? Number(row.currency) - 2000 : Number(row.currency);
-            return { appid, name, currency, key: JSON.stringify([appid, name, currency]) };
+            return { appid, name: !describedName && isGroupName(name) ? null : name, currency, key: JSON.stringify([appid, name, currency]) };
+        }
+
+        function isGroupName(name) {
+            return /^G[0-9a-f]+$/i.test(name || '');
+        }
+
+        function hasOrderBook(row, state) {
+            return ![false, 0, '0'].includes(row.description.commodity) && state?.item?.commodity !== false;
         }
 
         function listingLimits(row, fees, wallet) {
@@ -1671,7 +1684,7 @@
 
         function renderPriceRating(row, cell) {
             cell.dataset.seePriceRating = priceRating(row);
-            cell.title = row.referencePrice == null
+            cell.title = !hasOrderBook(row) ? t('This item has no order book.') : row.referencePrice == null
                 ? t('Price not checked')
                 : t('Calculated price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
         }
@@ -1719,6 +1732,9 @@
             };
             try {
                 for (const row of state.rows) {
+                    if (!hasOrderBook(row, state)) {
+                        continue;
+                    }
                     const { appid, name, currency, key } = priceIdentity(row);
                     if (!appid || !name || !currency) {
                         failed++;
@@ -1730,7 +1746,7 @@
                     groups.get(key).rows.push(row);
                 }
                 if (!groups.size) {
-                    state.pricingNotice = t('Some prices could not be checked.');
+                    state.pricingNotice = failed ? t('Some prices could not be checked.') : t('This item has no order book.');
                     publish();
                     return;
                 }
@@ -2039,6 +2055,11 @@
                     for (const row of rows) {
                         controller.signal.throwIfAborted();
                         state.controller.signal.throwIfAborted();
+                        if (!hasOrderBook(row, state)) {
+                            const tr = body.insertRow();
+                            tr.append(element('td', row.name), element('td', row.priceText), element('td', '—'), element('td', '—'), element('td', '—'), element('td', t('No order book; skipped')));
+                            continue;
+                        }
                         const identity = priceIdentity(row);
                         if (!identity.appid || !identity.name || !identity.currency) {
                             throw new Error(t('Cannot determine the item identity or matching wallet currency.'));
@@ -2610,17 +2631,34 @@
         }
 
         function openMarketSettings() {
-            if (orderStates().some(state => state.busy) || settingsBar.querySelector('dialog')) {
+            if (orderStates().some(state => state.busy) || document.querySelector('.see-settings-dialog')) {
                 return;
             }
-            const dialog = element('dialog', null, 'see-market-dialog see-settings-dialog');
-            dialog.append(element('h3', t('SEE settings')));
+            // The SSR market does not load Steam's legacy modal JS/CSS. Match the
+            // inventory's ShowConfirmDialog structure without depending on it.
+            const dialog = element('dialog', null, 'newmodal see-settings-dialog');
+            const headerBorder = element('div', null, 'newmodal_header_border');
+            const header = element('div', null, 'newmodal_header');
+            const dismiss = button('×', () => dialog.close(), header);
+            dismiss.className = 'newmodal_close';
+            dismiss.setAttribute('aria-label', t('Close'));
+            const title = element('div', 'Steam-Economy-Enhancer-Upgraded', 'title_text');
+            title.id = 'see-settings-title';
+            title.setAttribute('role', 'heading');
+            title.setAttribute('aria-level', '2');
+            dialog.setAttribute('aria-labelledby', title.id);
+            header.append(title);
+            headerBorder.append(header);
+            const border = element('div', null, 'newmodal_content_border');
+            const content = element('div', null, 'newmodal_content');
+            border.append(content);
+            dialog.append(element('div', null, 'modal_top_bar'), headerBorder, border);
             const form = createSettingsForm();
-            dialog.append(form);
-            const message = element('p', '', 'see-status');
-            const controls = element('div', null, 'see-toolbar');
-            dialog.append(message, controls);
-            button(t('Save settings'), () => {
+            const message = element('p', '');
+            message.setAttribute('role', 'status');
+            const controls = element('div', null, 'newmodal_buttons');
+            content.append(form, message, controls);
+            const save = button('', () => {
                 const invalid = [...form.querySelectorAll('input, select')].some(field => !field.checkValidity())
                     || ['NORMAL', 'FOIL', 'MISC'].some(category => Number(form.querySelector(`#SETTING_MIN_${category}_PRICE`).value) > Number(form.querySelector(`#SETTING_MAX_${category}_PRICE`).value));
                 if (invalid) {
@@ -2637,24 +2675,32 @@
                     checkListingPrices(state);
                 }
             }, controls);
-            button(t('Close'), () => dialog.close(), controls);
+            save.className = 'btn_green_steamui btn_medium';
+            save.append(element('span', t('Save settings')));
+            const close = button('', () => dialog.close(), controls);
+            close.className = 'btn_grey_steamui btn_medium';
+            close.append(element('span', t('Close')));
             dialog.addEventListener('close', () => dialog.remove(), { once: true });
-            settingsBar.append(dialog);
+            document.body.append(dialog);
             dialog.showModal();
         }
 
         function ensureMarketSettings() {
             if (settingsBar?.isConnected) {
+                placeSettingsEntry(settingsBar);
                 return;
             }
             const anchor = document.querySelector('main') || document.querySelector('#BG_bottom') || document.body;
-            settingsBar = element('div', null, 'see-modern-market');
+            settingsBar = element('span', null, 'see-settings-entry');
             settingsBar.id = 'see-market-settings';
-            const toolbar = element('div', null, 'see-toolbar');
-            settingsButton = button(t('SEE settings'), openMarketSettings, toolbar);
-            settingsButton.id = 'see_settings';
-            settingsBar.append(toolbar);
-            anchor.prepend(settingsBar);
+            const trigger = element('span');
+            trigger.id = 'see_settings';
+            settingsButton = button('⬖ Steam-Economy-Enhancer-Upgraded', openMarketSettings, trigger);
+            settingsButton.setAttribute('aria-label', t('SEE settings'));
+            settingsBar.append(trigger);
+            if (!placeSettingsEntry(settingsBar)) {
+                anchor.prepend(settingsBar);
+            }
         }
 
         function mount() {
@@ -2663,6 +2709,7 @@
             const kind = path.match(/^\/market\/(activelistings|buyorders|history)$/)?.[1];
             if (view?.path === path && view.host.isConnected) {
                 if (view.item) {
+                    refreshItemBook(view);
                     attachItemTables(view);
                 }
                 return;
@@ -2714,12 +2761,98 @@
                 || path === `/market/listings/${item.appid}/${encodeURIComponent(item.name)}`;
         }
 
-        function itemLoaderData() {
+        function marketLoaderData() {
             try {
-                return (unsafeWindow.SSR?.loaderData || []).map(data => typeof data === 'string' ? JSON.parse(data) : data).find(data => data?.myOrders) || {};
+                const ssr = unsafeWindow.SSR || JSON.parse(document.getElementById('valve-ssr-data')?.textContent || 'null');
+                return (ssr?.loaderData || []).flatMap(data => {
+                    try {
+                        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+                        return parsed && typeof parsed === 'object' ? [parsed] : [];
+                    } catch {
+                        return [];
+                    }
+                });
             } catch {
-                return {};
+                return [];
             }
+        }
+
+        function itemLoaderData(appid, name) {
+            return marketLoaderData().find(data => (data.myOrders || data.bCommodity != null || data.buckets)
+                && (data.appid == null || Number(data.appid) === appid)
+                && (!data.listingQuery?.strItemName || data.listingQuery.strItemName === name)) || {};
+        }
+
+        function itemBookDetails(appid, name) {
+            const loader = itemLoaderData(appid, name);
+            const description = readMarketSeed().queries.find(query => query.queryKey[0] === 'market' && query.queryKey[1] === 'description'
+                && Number(query.queryKey[2]) === appid && [query.queryKey[3], query.state.data?.market_bucket_group_id].includes(name))?.state.data;
+            return {
+                bookName: loader.initialSelectedBucketID || description?.market_hash_name || (!isGroupName(name) ? name : null),
+                commodity: loader.bCommodity ?? description?.commodity,
+                buckets: (loader.buckets || []).map(bucket => bucket.bucket_id)
+            };
+        }
+
+        function refreshItemBook(state) {
+            if (state.controller.signal.aborted) {
+                return;
+            }
+            const details = itemBookDetails(state.item.appid, state.item.name);
+            if (details.commodity != null) {
+                state.item.commodity = ![false, 0, '0'].includes(details.commodity);
+            }
+            state.item.buckets = details.buckets;
+            if (state.item.commodity === false) {
+                state.orderBook = null;
+                state.books.forEach(detachItemBook);
+                state.books = [];
+                state.bookError?.remove();
+                return;
+            }
+            state.item.bookName ||= details.bookName;
+            const name = state.item.bookName;
+            if (!name || state.requestedBook === name) {
+                return;
+            }
+            state.requestedBook = name;
+            const seeded = readMarketSeed().queries.find(query => query.queryKey[0] === 'market' && query.queryKey[1] === 'orderbook'
+                && Number(query.queryKey[2]) === state.item.appid && query.queryKey[3] === name)?.state.data;
+            if (seeded) {
+                state.receiveBook(seeded);
+                return;
+            }
+            loadOrderBook(state, state.item.appid, name).then(book => state.item.bookName === name && state.receiveBook(book)).catch(error => {
+                if (!state.controller.signal.aborted && state.item.commodity !== false && !state.orderBook) {
+                    state.books.forEach(detachItemBook);
+                    state.books = [];
+                    state.bookError = element('p', t('Order book expansion unavailable: {p0}', { p0: error.message }), 'see-status');
+                    state.host.append(state.bookError);
+                }
+            });
+        }
+
+        function orderBookFormatter(template, currency) {
+            const id = Number(currency) >= 2000 ? Number(currency) - 2000 : Number(currency);
+            const format = marketLoaderData().map(data => data.filterConfig?.currency).find(format => Number(format?.eCurrency) === id);
+            const sample = template.cells[0].textContent.match(/^(.*?)(\d(?:[\d.,\p{Z}]*\d)?)(.*?)$/u);
+            if (!format && !sample) {
+                return value => money(value, currency);
+            }
+            const decimal = sample?.[2].match(/([.,])(\d{1,2})$/);
+            const digits = format ? format.bWholeUnitsOnly ? 0 : 2 : decimal?.[2].length || 0;
+            const decimalSymbol = format?.strDecimalSymbol ?? decimal?.[1] ?? '.';
+            const thousands = format?.strThousandsSeparator ?? sample?.[2].slice(0, decimal?.index ?? sample[2].length).match(/[^\d]+/)?.[0]
+                ?? new Intl.NumberFormat(locale).formatToParts(1000).find(part => part.type === 'group')?.value ?? ',';
+            return value => {
+                const [whole, fraction] = (Number(value) / 100).toFixed(digits).split('.');
+                const number = whole.replace(/\B(?=(\d{3})+(?!\d))/g, thousands) + (fraction == null ? '' : decimalSymbol + fraction);
+                if (!format) {
+                    return sample[1] + number + sample[3];
+                }
+                const space = format.bSpaceForSymbol ? ' ' : '';
+                return format.bSuffixSymbol ? number + space + format.strSymbol : format.strSymbol + space + number;
+            };
         }
 
         function renderItemBook(state, book) {
@@ -2749,20 +2882,62 @@
             const expanded = depth > nativeCount;
             summary?.toggleAttribute('data-see-book-summary-hidden', expanded);
             const template = nativeRows[0];
-            book.body.replaceChildren();
-            for (const level of levels.slice(nativeCount, depth)) {
-                const tr = itemBookRow(template, money(level.price, data.eCurrency), level.quantity.toLocaleString(locale));
-                tr.dataset.price = String(level.price);
-                book.body.append(tr);
-            }
+            const formatPrice = orderBookFormatter(template, data.eCurrency);
+            const rows = levels.slice(nativeCount, depth).map(level => ({
+                key: `price:${level.price}`,
+                price: level.price,
+                template,
+                values: [formatPrice(level.price), level.quantity.toLocaleString(locale)]
+            }));
             const rest = levels.slice(depth);
             if (expanded && rest.length) {
-                const tr = itemBookRow(summary || template, t('{p0} or {p1}', { p0: money(rest[0].price, data.eCurrency), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale));
-                tr.classList.add('see-book-remainder');
-                book.body.append(tr);
+                rows.push({
+                    key: 'remainder',
+                    template: summary || template,
+                    values: [t('{p0} or {p1}', { p0: formatPrice(rest[0].price), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale)]
+                });
             }
+            // Native text has a one-shot update animation. Recreating unchanged
+            // rows on every mount/fetch restarts it, so retain rows by price/value.
+            const existing = new Map([...book.body.rows].map(row => [row.dataset.seeBookKey, row]));
+            const keys = new Set(rows.map(row => row.key));
+            // nth-child starts over in our extra tbody. Continue the native
+            // light/dark sequence from its first two rows instead.
+            const backgrounds = [template, nativeRows[1] || template].map(row => getComputedStyle(row).backgroundColor);
+            existing.forEach((row, key) => {
+                if (!keys.has(key)) {
+                    row.remove();
+                }
+            });
+            rows.forEach((entry, index) => {
+                const values = JSON.stringify(entry.values);
+                let row = existing.get(entry.key);
+                if (!row || row.dataset.seeBookValues !== values) {
+                    const replacement = itemBookRow(entry.template, ...entry.values);
+                    replacement.dataset.seeBookKey = entry.key;
+                    replacement.dataset.seeBookValues = values;
+                    if (entry.price != null) {
+                        replacement.dataset.price = String(entry.price);
+                    } else {
+                        replacement.classList.add('see-book-remainder');
+                    }
+                    row?.replaceWith(replacement);
+                    row = replacement;
+                }
+                const current = book.body.rows[index];
+                if (current !== row) {
+                    book.body.insertBefore(row, current || null);
+                }
+                const background = backgrounds[(nativeCount + index) % 2];
+                if (row.style.backgroundColor !== background) {
+                    row.style.backgroundColor = background;
+                }
+            });
             book.expand.disabled = !rest.length;
-            book.expand.textContent = rest.length ? t('Show 5 more price levels') : t('All price levels shown');
+            const label = rest.length ? t('Show 5 more price levels') : t('All price levels shown');
+            if (book.expand.textContent !== label) {
+                book.expand.textContent = label;
+            }
         }
 
         function itemBookRow(template, ...values) {
@@ -2898,11 +3073,10 @@
             } else {
                 anchor.prepend(host);
             }
-            const state = { path, host, item: { appid, name }, controller: new AbortController(), books: [], ownStates: [] };
+            const state = { path, host, item: { appid, name, ...itemBookDetails(appid, name) }, controller: new AbortController(), books: [], ownStates: [] };
             view = state;
-            const receive = result => {
-                const book = result?.data?.success ? result.data.data : null;
-                if (!state.controller.signal.aborted && book && Array.isArray(book.rgCompactSellOrders) && Array.isArray(book.rgCompactBuyOrders)) {
+            state.receiveBook = book => {
+                if (!state.controller.signal.aborted && state.item.commodity !== false && book && Array.isArray(book.rgCompactSellOrders) && Array.isArray(book.rgCompactBuyOrders)) {
                     state.orderBook = book;
                     state.bookError?.remove();
                     attachItemTables(state);
@@ -2915,8 +3089,17 @@
                 try {
                     const url = new URL(typeof args[0] === 'string' || args[0] instanceof URL ? args[0] : args[0].url, location.origin);
                     const query = JSON.parse(url.searchParams.get('qp') || 'null');
-                    if (url.origin === location.origin && url.pathname === '/market/orderbook' && url.searchParams.get('q') === 'Load' && Number(query?.[0]) === appid && query?.[1] === name) {
-                        promise.then(response => response.ok && response.clone().json().then(receive)).catch(() => {});
+                    if (url.origin === location.origin && url.pathname === '/market/orderbook' && url.searchParams.get('q') === 'Load' && Number(query?.[0]) === appid
+                        && state.item.commodity !== false && typeof query?.[1] === 'string'
+                        && (query[1] === state.item.bookName || state.item.buckets.includes(query[1]) || !state.item.bookName && isGroupName(name))) {
+                        const bookName = query[1];
+                        state.item.bookName = bookName;
+                        state.requestedBook = bookName;
+                        promise.then(response => response.ok && response.clone().json().then(result => {
+                            if (state.item.bookName === bookName && result?.data?.success) {
+                                state.receiveBook(result.data.data);
+                            }
+                        })).catch(() => {});
                     }
                 } catch {
                     // Unrelated fetches keep their original behavior.
@@ -2929,21 +3112,13 @@
                     unsafeWindow.fetch = originalFetch;
                 }
             };
-            const loader = itemLoaderData();
+            const loader = itemLoaderData(appid, name);
             const myOrders = loader.myOrders;
             if (myOrders?.rgSellOrders?.length || myOrders?.rgBuyOrders?.length) {
                 mountItemOrders(state, myOrders);
             }
             attachItemTables(state);
-            loadOrderBook(state, appid, name).then(book => receive({ data: { success: true, data: book } })).catch(error => {
-                if (!state.controller.signal.aborted && !state.orderBook) {
-                    // Keep working native tables visible when the initial read fails.
-                    state.books.forEach(detachItemBook);
-                    state.books = [];
-                    state.bookError = element('p', t('Order book expansion unavailable: {p0}', { p0: error.message }), 'see-status');
-                    host.append(state.bookError);
-                }
-            });
+            refreshItemBook(state);
         }
 
         injectCss(`
@@ -2990,11 +3165,6 @@
             .see-market-dialog { color:#e8edf2; background:#192a39; border:1px solid #526779; border-radius:6px; max-width:560px; padding:24px; }
             .see-market-dialog::backdrop { background:#000a; }
             .see-reprice-dialog { max-width:min(1100px, 90vw); max-height:85vh; }
-            .see-settings-dialog { max-width:min(720px, 90vw); max-height:85vh; overflow:auto; }
-            .see-settings-dialog #see_settings_modal input { display:inline-block; width:100px !important; margin-top:0; }
-            .see-settings-dialog #see_settings_modal input[type=checkbox] { width:16px !important; }
-            .see-settings-dialog fieldset { margin-top:24px; }
-            .see-settings-dialog fieldset label { display:block; margin:8px 0; }
             .see-market-dialog input { display:block; width:150px !important; margin-top:8px; }
             .see-history-search label { display:flex; flex-direction:column; gap:4px; }
             .see-history-search label:first-child { flex:1; min-width:220px; }
@@ -3002,7 +3172,7 @@
             .see-history-search button { align-self:end; }
         `);
         const observer = new MutationObserver(records => {
-            if (records.every(record => record.target.nodeType === 1 && record.target.closest('.see-modern-market, [data-see-book-extra], [data-see-book-controls]'))) {
+            if (records.every(record => record.target.nodeType === 1 && record.target.closest('.see-modern-market, #see-market-settings, .see-settings-dialog, [data-see-book-extra], [data-see-book-controls]'))) {
                 return;
             }
             clearTimeout(scheduled);
@@ -3017,6 +3187,7 @@
             }
             cleanup();
             settingsBar?.remove();
+            document.querySelector('.see-settings-dialog')?.remove();
             observer.disconnect();
             clearInterval(timer);
             clearTimeout(scheduled);
@@ -5257,8 +5428,7 @@
             $('#inventory_reload_button').remove();
 
             $('#see_settings').remove();
-            $('#global_action_menu').
-                prepend('<span id="see_settings"><a href="javascript:void(0)">⬖ Steam-Economy-Enhancer-Upgraded</a></span>');
+            placeSettingsEntry($('<span id="see_settings"><a href="javascript:void(0)">⬖ Steam-Economy-Enhancer-Upgraded</a></span>')[0]);
             $('#see_settings').on('click', '*', () => openSettings());
 
             const appId = getActiveInventory().m_appid;
@@ -5724,6 +5894,98 @@
     //#endregion
 
     //#region Settings
+    function placeSettingsEntry(entry) {
+        const actions = document.getElementById('global_action_menu');
+        const install = [...document.querySelectorAll('#global_header a[href], #global_action_menu a[href], header a[href], [role=banner] a[href]')].find(link => {
+            // Store navigation also has an About link. It must never receive the
+            // settings entry, even though it shares the install button's URL.
+            if (link.closest('nav, ul, menu, dialog, [role=navigation], [role=menu], [hidden], [aria-hidden=true]')) {
+                return false;
+            }
+            try {
+                const url = new URL(link.href, location.origin);
+                return url.hostname === 'store.steampowered.com' && /^\/about\/?$/.test(url.pathname);
+            } catch {
+                return false;
+            }
+        });
+        if (install && entry.classList.contains('see-settings-entry')) {
+            const font = getComputedStyle(install);
+            for (const property of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant', 'letterSpacing']) {
+                if (font[property] && entry.style[property] !== font[property]) {
+                    entry.style[property] = font[property];
+                }
+            }
+        }
+        let target = install;
+        if (actions && (!install || actions.contains(install))) {
+            while (target && target.parentElement !== actions) {
+                target = target.parentElement;
+            }
+            target ||= actions.firstElementChild;
+            if (target === entry) {
+                return true;
+            }
+            if (entry.parentElement !== actions || target && entry.nextElementSibling !== target) {
+                actions.insertBefore(entry, target);
+            }
+            return true;
+        }
+        if (target) {
+            // Keep the entry outside Steam's install-button wrapper/background.
+            if (target.parentElement.tagName === 'DIV' && target.parentElement.childElementCount === 1) {
+                target = target.parentElement;
+            }
+            if (entry.nextElementSibling !== target) {
+                target.before(entry);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    function injectSettingsStyles() {
+        injectCss(`
+            #see_settings { background:#26566c; margin-right:10px; height:24px; line-height:24px; display:inline-block; padding:0 6px; }
+            #see_settings_modal select, #see_settings_modal input[type=number] { background-color:black; color:white; border:transparent; padding:4px 8px; }
+            #see_settings_modal input[type=number] { width:100px; }
+            #see_settings_modal input[type=checkbox] { width:16px; height:16px; vertical-align:middle; accent-color:#000; }
+            .see-button-settings { margin-top:20px; }
+            .see-button-settings label { display:block; margin:6px 0; }
+
+            .see-settings-entry { display:inline-block; flex-shrink:0; white-space:nowrap; font:inherit; vertical-align:middle; }
+            .see-settings-entry button { appearance:none; background:none; border:0; border-radius:0; padding:0; margin:0; height:24px; font:inherit; letter-spacing:inherit; line-height:24px; color:#ebebeb; cursor:pointer; }
+            .see-settings-entry button:hover:not(:disabled) { color:#fff; }
+            .see-settings-entry button:disabled { opacity:.5; cursor:default; }
+            .see-settings-entry button:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
+
+            /* Steam inventory's native newmodal appearance, scoped to our SSR fallback. */
+            dialog.see-settings-dialog { position:fixed; inset:0; margin:auto; padding:0; border:0; border-radius:0; width:max-content; min-width:min(500px, calc(100vw - 32px)); max-width:min(900px, calc(100vw - 32px)); max-height:calc(100vh - 48px); background:radial-gradient(circle at top left, rgba(74,81,92,.4) 0%, rgba(75,81,92,0) 60%), #25282e; box-shadow:0 0 10px #000; color:#acb2b8; font-family:"Motiva Sans",Arial,sans-serif; font-weight:400; }
+            dialog.see-settings-dialog[open] { display:flex; flex-direction:column; }
+            .see-settings-dialog::backdrop { background:rgba(0,0,0,.8); }
+            .see-settings-dialog .modal_top_bar { height:1px; flex-shrink:0; background:linear-gradient(to right, #00ccff, #3366ff); }
+            .see-settings-dialog .newmodal_header_border { flex-shrink:0; }
+            .see-settings-dialog .newmodal_header { position:relative; text-align:left; font-size:22px; font-weight:700; color:#fff; }
+            .see-settings-dialog .title_text { display:block; padding:24px 24px 0; }
+            .see-settings-dialog .newmodal_close { position:absolute; top:9px; right:9px; width:16px; height:16px; margin:0; padding:0; border:0; background:none; color:#fff; font:20px/16px Arial,sans-serif; cursor:pointer; opacity:.7; }
+            .see-settings-dialog .newmodal_close:hover { opacity:1; }
+            .see-settings-dialog .newmodal_content_border { display:flex; min-height:0; padding:0 1px 1px; }
+            .see-settings-dialog .newmodal_content { box-sizing:border-box; width:100%; padding:24px; overflow:auto; overflow-wrap:break-word; font-size:16px; line-height:21px; }
+            .see-settings-dialog .newmodal_content p { font-size:16px; line-height:19px; color:#acb2b8; }
+            .see-settings-dialog .newmodal_buttons { text-align:right; }
+            .see-settings-dialog .newmodal_buttons button { appearance:none; display:inline-block; padding:1px; border:0; border-radius:2px; margin:12px 0 0 12px; background:transparent; font:inherit; cursor:pointer; }
+            .see-settings-dialog .newmodal_buttons button > span { display:block; border-radius:2px; padding:0 15px; font-size:15px; line-height:30px; }
+            .see-settings-dialog .btn_green_steamui { color:#d2efa9; text-shadow:1px 1px 0 rgba(0,0,0,.3); }
+            .see-settings-dialog .btn_green_steamui > span { background:linear-gradient(to right, #75b022 5%, #588a1b 95%); }
+            .see-settings-dialog .btn_green_steamui:hover > span { background:linear-gradient(to right, #8ed629 5%, #6aa621 95%); }
+            .see-settings-dialog .btn_grey_steamui { color:#dfe3e6; }
+            .see-settings-dialog .btn_grey_steamui > span { background:#32363f; box-shadow:2px 2px 5px rgba(0,0,0,.2); }
+            .see-settings-dialog .btn_grey_steamui:hover > span { background:#464d58; box-shadow:2px 2px 15px rgba(0,0,0,.5); }
+            .see-settings-dialog .newmodal_buttons button:hover { color:#fff; }
+            .see-settings-dialog button:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
+        `);
+    }
+
     function createSettingsForm() {
         const template = document.createElement('template');
         template.innerHTML = `<div id="see_settings_modal">
@@ -5867,14 +6129,7 @@
         [data-see-inventory-hidden] { display:none !important; }
         .sell_manual { border:0; padding:0; font:inherit; text-align:center; cursor:pointer; }
         .sell_manual:disabled { opacity:.45; cursor:default; }
-        .see-button-settings { margin-top:20px; }
-        .see-button-settings label { display:block; margin:6px 0; }
         .see_inventory_buttons > .see_inventory_buttons, .see_inventory_buttons > #inventory_items_spinner {flex-basis: 100%;}
-
-        #see_settings { background: #26566c; margin-right: 10px; height: 24px; line-height:24px; display:inline-block; padding: 0px 6px; }
-        #see_settings_modal select, #see_settings_modal input[type="number"] { background-color: black; color: white; border: transparent; padding: 4px 8px; }
-        #see_settings_modal input[type="number"] { width: 100px; }
-        #see_settings_modal input[type="checkbox"] { width: 16px; height: 16px; vertical-align: middle; accent-color: #000; }
 
     `);
 
