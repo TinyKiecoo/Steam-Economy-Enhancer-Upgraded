@@ -156,7 +156,7 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
     });
     const document = window.document;
     const click = text => {
-        const node = [...document.querySelectorAll('#see-modern-market button, #see-market-settings button')].find(button => button.textContent === text);
+        const node = [...document.querySelectorAll('#see-modern-market button, #see-market-settings button, .see-settings-dialog button')].find(button => button.textContent === text || button.getAttribute('aria-label') === text);
         assert.ok(node, `Missing button: ${text}`);
         node.click();
         return node;

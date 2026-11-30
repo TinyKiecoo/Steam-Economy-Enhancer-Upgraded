@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.1
+// @version            7.8.2
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -126,6 +126,8 @@
         }
     }
     //#endregion
+
+    injectSettingsStyles();
 
     // The SSR market has neither the legacy DOM nor GetCurrencyCode/g_rgWalletInfo.
     // Keep its initialization ahead of all code which requires those globals.
@@ -2610,17 +2612,34 @@
         }
 
         function openMarketSettings() {
-            if (orderStates().some(state => state.busy) || settingsBar.querySelector('dialog')) {
+            if (orderStates().some(state => state.busy) || document.querySelector('.see-settings-dialog')) {
                 return;
             }
-            const dialog = element('dialog', null, 'see-market-dialog see-settings-dialog');
-            dialog.append(element('h3', t('SEE settings')));
+            // The SSR market does not load Steam's legacy modal JS/CSS. Match the
+            // inventory's ShowConfirmDialog structure without depending on it.
+            const dialog = element('dialog', null, 'newmodal see-settings-dialog');
+            const headerBorder = element('div', null, 'newmodal_header_border');
+            const header = element('div', null, 'newmodal_header');
+            const dismiss = button('×', () => dialog.close(), header);
+            dismiss.className = 'newmodal_close';
+            dismiss.setAttribute('aria-label', t('Close'));
+            const title = element('div', 'Steam-Economy-Enhancer-Upgraded', 'title_text');
+            title.id = 'see-settings-title';
+            title.setAttribute('role', 'heading');
+            title.setAttribute('aria-level', '2');
+            dialog.setAttribute('aria-labelledby', title.id);
+            header.append(title);
+            headerBorder.append(header);
+            const border = element('div', null, 'newmodal_content_border');
+            const content = element('div', null, 'newmodal_content');
+            border.append(content);
+            dialog.append(element('div', null, 'modal_top_bar'), headerBorder, border);
             const form = createSettingsForm();
-            dialog.append(form);
-            const message = element('p', '', 'see-status');
-            const controls = element('div', null, 'see-toolbar');
-            dialog.append(message, controls);
-            button(t('Save settings'), () => {
+            const message = element('p', '');
+            message.setAttribute('role', 'status');
+            const controls = element('div', null, 'newmodal_buttons');
+            content.append(form, message, controls);
+            const save = button('', () => {
                 const invalid = [...form.querySelectorAll('input, select')].some(field => !field.checkValidity())
                     || ['NORMAL', 'FOIL', 'MISC'].some(category => Number(form.querySelector(`#SETTING_MIN_${category}_PRICE`).value) > Number(form.querySelector(`#SETTING_MAX_${category}_PRICE`).value));
                 if (invalid) {
@@ -2637,24 +2656,42 @@
                     checkListingPrices(state);
                 }
             }, controls);
-            button(t('Close'), () => dialog.close(), controls);
+            save.className = 'btn_green_steamui btn_medium';
+            save.append(element('span', t('Save settings')));
+            const close = button('', () => dialog.close(), controls);
+            close.className = 'btn_grey_steamui btn_medium';
+            close.append(element('span', t('Close')));
             dialog.addEventListener('close', () => dialog.remove(), { once: true });
-            settingsBar.append(dialog);
+            document.body.append(dialog);
             dialog.showModal();
         }
 
         function ensureMarketSettings() {
+            const actions = document.getElementById('global_action_menu');
+            const install = document.querySelector('header a[href^="https://store.steampowered.com/about"]');
             if (settingsBar?.isConnected) {
+                if (actions && settingsBar.parentElement !== actions) {
+                    actions.prepend(settingsBar);
+                } else if (!actions && install && settingsBar.nextElementSibling !== install) {
+                    install.before(settingsBar);
+                }
                 return;
             }
             const anchor = document.querySelector('main') || document.querySelector('#BG_bottom') || document.body;
-            settingsBar = element('div', null, 'see-modern-market');
+            settingsBar = element('span', null, 'see-settings-entry');
             settingsBar.id = 'see-market-settings';
-            const toolbar = element('div', null, 'see-toolbar');
-            settingsButton = button(t('SEE settings'), openMarketSettings, toolbar);
-            settingsButton.id = 'see_settings';
-            settingsBar.append(toolbar);
-            anchor.prepend(settingsBar);
+            const trigger = element('span');
+            trigger.id = 'see_settings';
+            settingsButton = button('⬖ Steam-Economy-Enhancer-Upgraded', openMarketSettings, trigger);
+            settingsButton.setAttribute('aria-label', t('SEE settings'));
+            settingsBar.append(trigger);
+            if (actions) {
+                actions.prepend(settingsBar);
+            } else if (install) {
+                install.before(settingsBar);
+            } else {
+                anchor.prepend(settingsBar);
+            }
         }
 
         function mount() {
@@ -2990,11 +3027,6 @@
             .see-market-dialog { color:#e8edf2; background:#192a39; border:1px solid #526779; border-radius:6px; max-width:560px; padding:24px; }
             .see-market-dialog::backdrop { background:#000a; }
             .see-reprice-dialog { max-width:min(1100px, 90vw); max-height:85vh; }
-            .see-settings-dialog { max-width:min(720px, 90vw); max-height:85vh; overflow:auto; }
-            .see-settings-dialog #see_settings_modal input { display:inline-block; width:100px !important; margin-top:0; }
-            .see-settings-dialog #see_settings_modal input[type=checkbox] { width:16px !important; }
-            .see-settings-dialog fieldset { margin-top:24px; }
-            .see-settings-dialog fieldset label { display:block; margin:8px 0; }
             .see-market-dialog input { display:block; width:150px !important; margin-top:8px; }
             .see-history-search label { display:flex; flex-direction:column; gap:4px; }
             .see-history-search label:first-child { flex:1; min-width:220px; }
@@ -3002,7 +3034,7 @@
             .see-history-search button { align-self:end; }
         `);
         const observer = new MutationObserver(records => {
-            if (records.every(record => record.target.nodeType === 1 && record.target.closest('.see-modern-market, [data-see-book-extra], [data-see-book-controls]'))) {
+            if (records.every(record => record.target.nodeType === 1 && record.target.closest('.see-modern-market, #see-market-settings, .see-settings-dialog, [data-see-book-extra], [data-see-book-controls]'))) {
                 return;
             }
             clearTimeout(scheduled);
@@ -3017,6 +3049,7 @@
             }
             cleanup();
             settingsBar?.remove();
+            document.querySelector('.see-settings-dialog')?.remove();
             observer.disconnect();
             clearInterval(timer);
             clearTimeout(scheduled);
@@ -5724,6 +5757,48 @@
     //#endregion
 
     //#region Settings
+    function injectSettingsStyles() {
+        injectCss(`
+            #see_settings { background:#26566c; margin-right:10px; height:24px; line-height:24px; display:inline-block; padding:0 6px; }
+            #see_settings_modal select, #see_settings_modal input[type=number] { background-color:black; color:white; border:transparent; padding:4px 8px; }
+            #see_settings_modal input[type=number] { width:100px; }
+            #see_settings_modal input[type=checkbox] { width:16px; height:16px; vertical-align:middle; accent-color:#000; }
+            .see-button-settings { margin-top:20px; }
+            .see-button-settings label { display:block; margin:6px 0; }
+
+            .see-settings-entry { display:inline-block; font:11px Arial,Helvetica,sans-serif; vertical-align:middle; }
+            .see-settings-entry button { appearance:none; background:none; border:0; border-radius:0; padding:0; margin:0; height:24px; font:inherit; line-height:24px; color:#ebebeb; cursor:pointer; }
+            .see-settings-entry button:hover:not(:disabled) { color:#fff; }
+            .see-settings-entry button:disabled { opacity:.5; cursor:default; }
+            .see-settings-entry button:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
+
+            /* Steam inventory's native newmodal appearance, scoped to our SSR fallback. */
+            dialog.see-settings-dialog { position:fixed; inset:0; margin:auto; padding:0; border:0; border-radius:0; width:max-content; min-width:min(500px, calc(100vw - 32px)); max-width:min(900px, calc(100vw - 32px)); max-height:calc(100vh - 48px); background:radial-gradient(circle at top left, rgba(74,81,92,.4) 0%, rgba(75,81,92,0) 60%), #25282e; box-shadow:0 0 10px #000; color:#acb2b8; font-family:"Motiva Sans",Arial,sans-serif; font-weight:400; }
+            dialog.see-settings-dialog[open] { display:flex; flex-direction:column; }
+            .see-settings-dialog::backdrop { background:rgba(0,0,0,.8); }
+            .see-settings-dialog .modal_top_bar { height:1px; flex-shrink:0; background:linear-gradient(to right, #00ccff, #3366ff); }
+            .see-settings-dialog .newmodal_header_border { flex-shrink:0; }
+            .see-settings-dialog .newmodal_header { position:relative; text-align:left; font-size:22px; font-weight:700; color:#fff; }
+            .see-settings-dialog .title_text { display:block; padding:24px 24px 0; }
+            .see-settings-dialog .newmodal_close { position:absolute; top:9px; right:9px; width:16px; height:16px; margin:0; padding:0; border:0; background:none; color:#fff; font:20px/16px Arial,sans-serif; cursor:pointer; opacity:.7; }
+            .see-settings-dialog .newmodal_close:hover { opacity:1; }
+            .see-settings-dialog .newmodal_content_border { display:flex; min-height:0; padding:0 1px 1px; }
+            .see-settings-dialog .newmodal_content { box-sizing:border-box; width:100%; padding:24px; overflow:auto; overflow-wrap:break-word; font-size:16px; line-height:21px; }
+            .see-settings-dialog .newmodal_content p { font-size:16px; line-height:19px; color:#acb2b8; }
+            .see-settings-dialog .newmodal_buttons { text-align:right; }
+            .see-settings-dialog .newmodal_buttons button { appearance:none; display:inline-block; padding:1px; border:0; border-radius:2px; margin:12px 0 0 12px; background:transparent; font:inherit; cursor:pointer; }
+            .see-settings-dialog .newmodal_buttons button > span { display:block; border-radius:2px; padding:0 15px; font-size:15px; line-height:30px; }
+            .see-settings-dialog .btn_green_steamui { color:#d2efa9; text-shadow:1px 1px 0 rgba(0,0,0,.3); }
+            .see-settings-dialog .btn_green_steamui > span { background:linear-gradient(to right, #75b022 5%, #588a1b 95%); }
+            .see-settings-dialog .btn_green_steamui:hover > span { background:linear-gradient(to right, #8ed629 5%, #6aa621 95%); }
+            .see-settings-dialog .btn_grey_steamui { color:#dfe3e6; }
+            .see-settings-dialog .btn_grey_steamui > span { background:#32363f; box-shadow:2px 2px 5px rgba(0,0,0,.2); }
+            .see-settings-dialog .btn_grey_steamui:hover > span { background:#464d58; box-shadow:2px 2px 15px rgba(0,0,0,.5); }
+            .see-settings-dialog .newmodal_buttons button:hover { color:#fff; }
+            .see-settings-dialog button:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
+        `);
+    }
+
     function createSettingsForm() {
         const template = document.createElement('template');
         template.innerHTML = `<div id="see_settings_modal">
@@ -5867,14 +5942,7 @@
         [data-see-inventory-hidden] { display:none !important; }
         .sell_manual { border:0; padding:0; font:inherit; text-align:center; cursor:pointer; }
         .sell_manual:disabled { opacity:.45; cursor:default; }
-        .see-button-settings { margin-top:20px; }
-        .see-button-settings label { display:block; margin:6px 0; }
         .see_inventory_buttons > .see_inventory_buttons, .see_inventory_buttons > #inventory_items_spinner {flex-basis: 100%;}
-
-        #see_settings { background: #26566c; margin-right: 10px; height: 24px; line-height:24px; display:inline-block; padding: 0px 6px; }
-        #see_settings_modal select, #see_settings_modal input[type="number"] { background-color: black; color: white; border: transparent; padding: 4px 8px; }
-        #see_settings_modal input[type="number"] { width: 100px; }
-        #see_settings_modal input[type="checkbox"] { width: 16px; height: 16px; vertical-align: middle; accent-color: #000; }
 
     `);
 
