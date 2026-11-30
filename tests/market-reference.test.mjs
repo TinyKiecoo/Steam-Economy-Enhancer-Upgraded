@@ -41,11 +41,11 @@ test('all six upstream low-quantity boundaries use per-level quantities and resp
     assert.equal(reference([], { ...book(), rgCompactSellOrders: [200, 1] }), 200);
 });
 
-test('upstream clamps before applying the highest buy order, except for history-only mode', () => {
+test('market price limits also cap the highest buy order', () => {
     assert.equal(reference([], null), 1000);
     assert.equal(reference(history, book(), { minimum: 500 }), 500);
     assert.equal(reference(history, book(), { maximum: 300 }), 300);
-    assert.equal(reference(history, book(200, 800), { maximum: 300 }), 800);
+    assert.equal(reference(history, book(200, 800), { maximum: 300 }), 300);
     assert.equal(reference(history, book(200, 800), { maximum: 300, algorithm: 4 }), 300);
     // All inputs and limits are seller prices after fee conversion; offsets never enter the comparison.
     assert.equal(reference(history, book(), { minimum: 5, maximum: 1000 }, price => Math.floor(price / 2)), 200);
