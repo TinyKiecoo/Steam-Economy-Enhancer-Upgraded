@@ -1483,7 +1483,7 @@ test('item own listings reuse selection, filtering, sorting, totals and direct r
 });
 
 test('order book expansion preserves Steam table nodes, styles and typography wrappers', async t => {
-    const styles = '<style>.native-orders {border-collapse:separate; border-spacing:3px; width:275px; background:rgb(8, 11, 14)} .native-orders td {padding:2px 9px; border:1px dotted rgb(70, 80, 90); text-align:center} .native-value {font:12px/17px serif; color:rgb(160, 170, 180)}</style>';
+    const styles = '<style>.native-orders {border-collapse:separate; border-spacing:3px; width:275px; background:rgb(8, 11, 14)} .native-orders tbody tr:nth-child(odd) {background-color:rgb(44,60,75)} .native-orders tbody tr:nth-child(even) {background-color:rgb(18,27,36)} .native-orders td {padding:2px 9px; border:1px dotted rgb(70, 80, 90); text-align:center} .native-value {font:12px/17px serif; color:rgb(160, 170, 180)}</style>';
     const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: bookData() } }), 'en-US', { html: styles + nativeBook('sell') + nativeBook('buy') });
     const table = app.document.querySelector('#native-sell');
     const header = table.tHead;
@@ -1518,6 +1518,19 @@ test('order book expansion preserves Steam table nodes, styles and typography wr
     assert.deepEqual(style(extra.cells[0]), style(first.cells[0]));
     assert.deepEqual(style(extra.cells[0].firstElementChild), style(first.cells[0].firstElementChild));
     assert.deepEqual([table, first.cells[0], first.cells[0].firstElementChild].map(style), originalStyles);
+    const assertStripes = () => {
+        const rows = [...body.rows].slice(0, 5).concat([...table.querySelector('[data-see-book-extra]').rows]);
+        const backgrounds = rows.map(row => app.window.getComputedStyle(row).backgroundColor);
+        assert.equal(backgrounds[0], 'rgb(44, 60, 75)');
+        assert.equal(backgrounds[5], 'rgb(18, 27, 36)');
+        backgrounds.slice(1).forEach((background, index) => assert.notEqual(background, backgrounds[index], 'Adjacent rows must continue alternating across tbody boundaries'));
+    };
+    assertStripes();
+    table.querySelector('button').click();
+    assertStripes();
+    table.querySelector('button').click();
+    assertStripes();
+    assert.equal(first.outerHTML, originalFirst);
     app.window.history.pushState({}, '', '/market');
     app.window.dispatchEvent(new app.window.Event('popstate'));
     assert.equal(table.tHead, header);

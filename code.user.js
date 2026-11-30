@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.4
+// @version            7.8.5
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -2901,6 +2901,9 @@
             // rows on every mount/fetch restarts it, so retain rows by price/value.
             const existing = new Map([...book.body.rows].map(row => [row.dataset.seeBookKey, row]));
             const keys = new Set(rows.map(row => row.key));
+            // nth-child starts over in our extra tbody. Continue the native
+            // light/dark sequence from its first two rows instead.
+            const backgrounds = [template, nativeRows[1] || template].map(row => getComputedStyle(row).backgroundColor);
             existing.forEach((row, key) => {
                 if (!keys.has(key)) {
                     row.remove();
@@ -2924,6 +2927,10 @@
                 const current = book.body.rows[index];
                 if (current !== row) {
                     book.body.insertBefore(row, current || null);
+                }
+                const background = backgrounds[(nativeCount + index) % 2];
+                if (row.style.backgroundColor !== background) {
+                    row.style.backgroundColor = background;
                 }
             });
             book.expand.disabled = !rest.length;
@@ -5902,6 +5909,14 @@
                 return false;
             }
         });
+        if (install && entry.classList.contains('see-settings-entry')) {
+            const font = getComputedStyle(install);
+            for (const property of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant', 'letterSpacing']) {
+                if (font[property] && entry.style[property] !== font[property]) {
+                    entry.style[property] = font[property];
+                }
+            }
+        }
         let target = install;
         if (actions && (!install || actions.contains(install))) {
             while (target && target.parentElement !== actions) {
@@ -5938,8 +5953,8 @@
             .see-button-settings { margin-top:20px; }
             .see-button-settings label { display:block; margin:6px 0; }
 
-            .see-settings-entry { display:inline-block; flex-shrink:0; white-space:nowrap; font:11px Arial,Helvetica,sans-serif; vertical-align:middle; }
-            .see-settings-entry button { appearance:none; background:none; border:0; border-radius:0; padding:0; margin:0; height:24px; font:inherit; line-height:24px; color:#ebebeb; cursor:pointer; }
+            .see-settings-entry { display:inline-block; flex-shrink:0; white-space:nowrap; font:inherit; vertical-align:middle; }
+            .see-settings-entry button { appearance:none; background:none; border:0; border-radius:0; padding:0; margin:0; height:24px; font:inherit; letter-spacing:inherit; line-height:24px; color:#ebebeb; cursor:pointer; }
             .see-settings-entry button:hover:not(:disabled) { color:#fff; }
             .see-settings-entry button:disabled { opacity:.5; cursor:default; }
             .see-settings-entry button:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
