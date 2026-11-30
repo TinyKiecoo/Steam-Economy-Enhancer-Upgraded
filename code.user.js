@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.3
+// @version            7.8.4
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -2686,14 +2686,8 @@
         }
 
         function ensureMarketSettings() {
-            const actions = document.getElementById('global_action_menu');
-            const install = document.querySelector('header a[href^="https://store.steampowered.com/about"]');
             if (settingsBar?.isConnected) {
-                if (actions && settingsBar.parentElement !== actions) {
-                    actions.prepend(settingsBar);
-                } else if (!actions && install && settingsBar.nextElementSibling !== install) {
-                    install.before(settingsBar);
-                }
+                placeSettingsEntry(settingsBar);
                 return;
             }
             const anchor = document.querySelector('main') || document.querySelector('#BG_bottom') || document.body;
@@ -2704,11 +2698,7 @@
             settingsButton = button('⬖ Steam-Economy-Enhancer-Upgraded', openMarketSettings, trigger);
             settingsButton.setAttribute('aria-label', t('SEE settings'));
             settingsBar.append(trigger);
-            if (actions) {
-                actions.prepend(settingsBar);
-            } else if (install) {
-                install.before(settingsBar);
-            } else {
+            if (!placeSettingsEntry(settingsBar)) {
                 anchor.prepend(settingsBar);
             }
         }
@@ -2893,20 +2883,54 @@
             summary?.toggleAttribute('data-see-book-summary-hidden', expanded);
             const template = nativeRows[0];
             const formatPrice = orderBookFormatter(template, data.eCurrency);
-            book.body.replaceChildren();
-            for (const level of levels.slice(nativeCount, depth)) {
-                const tr = itemBookRow(template, formatPrice(level.price), level.quantity.toLocaleString(locale));
-                tr.dataset.price = String(level.price);
-                book.body.append(tr);
-            }
+            const rows = levels.slice(nativeCount, depth).map(level => ({
+                key: `price:${level.price}`,
+                price: level.price,
+                template,
+                values: [formatPrice(level.price), level.quantity.toLocaleString(locale)]
+            }));
             const rest = levels.slice(depth);
             if (expanded && rest.length) {
-                const tr = itemBookRow(summary || template, t('{p0} or {p1}', { p0: formatPrice(rest[0].price), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale));
-                tr.classList.add('see-book-remainder');
-                book.body.append(tr);
+                rows.push({
+                    key: 'remainder',
+                    template: summary || template,
+                    values: [t('{p0} or {p1}', { p0: formatPrice(rest[0].price), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale)]
+                });
             }
+            // Native text has a one-shot update animation. Recreating unchanged
+            // rows on every mount/fetch restarts it, so retain rows by price/value.
+            const existing = new Map([...book.body.rows].map(row => [row.dataset.seeBookKey, row]));
+            const keys = new Set(rows.map(row => row.key));
+            existing.forEach((row, key) => {
+                if (!keys.has(key)) {
+                    row.remove();
+                }
+            });
+            rows.forEach((entry, index) => {
+                const values = JSON.stringify(entry.values);
+                let row = existing.get(entry.key);
+                if (!row || row.dataset.seeBookValues !== values) {
+                    const replacement = itemBookRow(entry.template, ...entry.values);
+                    replacement.dataset.seeBookKey = entry.key;
+                    replacement.dataset.seeBookValues = values;
+                    if (entry.price != null) {
+                        replacement.dataset.price = String(entry.price);
+                    } else {
+                        replacement.classList.add('see-book-remainder');
+                    }
+                    row?.replaceWith(replacement);
+                    row = replacement;
+                }
+                const current = book.body.rows[index];
+                if (current !== row) {
+                    book.body.insertBefore(row, current || null);
+                }
+            });
             book.expand.disabled = !rest.length;
-            book.expand.textContent = rest.length ? t('Show 5 more price levels') : t('All price levels shown');
+            const label = rest.length ? t('Show 5 more price levels') : t('All price levels shown');
+            if (book.expand.textContent !== label) {
+                book.expand.textContent = label;
+            }
         }
 
         function itemBookRow(template, ...values) {
@@ -5397,8 +5421,7 @@
             $('#inventory_reload_button').remove();
 
             $('#see_settings').remove();
-            $('#global_action_menu').
-                prepend('<span id="see_settings"><a href="javascript:void(0)">⬖ Steam-Economy-Enhancer-Upgraded</a></span>');
+            placeSettingsEntry($('<span id="see_settings"><a href="javascript:void(0)">⬖ Steam-Economy-Enhancer-Upgraded</a></span>')[0]);
             $('#see_settings').on('click', '*', () => openSettings());
 
             const appId = getActiveInventory().m_appid;
@@ -5864,6 +5887,48 @@
     //#endregion
 
     //#region Settings
+    function placeSettingsEntry(entry) {
+        const actions = document.getElementById('global_action_menu');
+        const install = [...document.querySelectorAll('#global_header a[href], #global_action_menu a[href], header a[href], [role=banner] a[href]')].find(link => {
+            // Store navigation also has an About link. It must never receive the
+            // settings entry, even though it shares the install button's URL.
+            if (link.closest('nav, ul, menu, dialog, [role=navigation], [role=menu], [hidden], [aria-hidden=true]')) {
+                return false;
+            }
+            try {
+                const url = new URL(link.href, location.origin);
+                return url.hostname === 'store.steampowered.com' && /^\/about\/?$/.test(url.pathname);
+            } catch {
+                return false;
+            }
+        });
+        let target = install;
+        if (actions && (!install || actions.contains(install))) {
+            while (target && target.parentElement !== actions) {
+                target = target.parentElement;
+            }
+            target ||= actions.firstElementChild;
+            if (target === entry) {
+                return true;
+            }
+            if (entry.parentElement !== actions || target && entry.nextElementSibling !== target) {
+                actions.insertBefore(entry, target);
+            }
+            return true;
+        }
+        if (target) {
+            // Keep the entry outside Steam's install-button wrapper/background.
+            if (target.parentElement.tagName === 'DIV' && target.parentElement.childElementCount === 1) {
+                target = target.parentElement;
+            }
+            if (entry.nextElementSibling !== target) {
+                target.before(entry);
+            }
+            return true;
+        }
+        return false;
+    }
+
     function injectSettingsStyles() {
         injectCss(`
             #see_settings { background:#26566c; margin-right:10px; height:24px; line-height:24px; display:inline-block; padding:0 6px; }
@@ -5873,7 +5938,7 @@
             .see-button-settings { margin-top:20px; }
             .see-button-settings label { display:block; margin:6px 0; }
 
-            .see-settings-entry { display:inline-block; font:11px Arial,Helvetica,sans-serif; vertical-align:middle; }
+            .see-settings-entry { display:inline-block; flex-shrink:0; white-space:nowrap; font:11px Arial,Helvetica,sans-serif; vertical-align:middle; }
             .see-settings-entry button { appearance:none; background:none; border:0; border-radius:0; padding:0; margin:0; height:24px; font:inherit; line-height:24px; color:#ebebeb; cursor:pointer; }
             .see-settings-entry button:hover:not(:disabled) { color:#fff; }
             .see-settings-entry button:disabled { opacity:.5; cursor:default; }

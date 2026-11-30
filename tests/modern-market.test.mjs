@@ -870,6 +870,37 @@ test('SEE settings work on all market pages without inventory or legacy modal gl
     }
 });
 
+test('settings target Install Steam rather than the navigation About link and recover after header replacement', async t => {
+    const header = '<header><nav><ul><li><a href="https://store.steampowered.com/about/?snr=globalheader">About</a></li></ul></nav><div id="account-actions"><div id="install-wrapper"><a href="https://store.steampowered.com/about/">安装 Steam</a></div><button>Account</button></div></header>';
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { html: header + navigation });
+    const menu = app.document.querySelector('header nav').outerHTML;
+    const installed = () => {
+        const settings = app.document.querySelector('#see-market-settings');
+        return settings && app.document.querySelector('#install-wrapper').previousElementSibling === settings;
+    };
+    assert.equal(installed(), true);
+    app.click('SEE settings');
+    assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
+    app.click('Close');
+    app.document.querySelector('header').outerHTML = header;
+    await waitFor(installed);
+    assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
+    assert.equal(app.document.querySelector('header nav').outerHTML, menu);
+    app.click('SEE settings');
+    assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
+});
+
+test('a late Steam header moves the existing settings entry out of the page body', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])]);
+    const settingsEntry = app.document.querySelector('#see-market-settings');
+    const header = app.document.createElement('header');
+    header.innerHTML = '<nav><a href="https://store.steampowered.com/about/">About</a></nav><div><a id="install" href="https://store.steampowered.com/about/?l=russian">Установить Steam</a><button>Account</button></div>';
+    app.document.body.prepend(header);
+    await waitFor(() => app.document.querySelector('#install').previousElementSibling === settingsEntry);
+    assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
+    assert.equal(header.querySelector('nav #see-market-settings'), null);
+});
+
 test('market settings reject reversed bounds and recalculate colors immediately using cached data', async t => {
     const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], pricingService(), 'en-US', { pricing: true });
     await waitFor(() => pricingDone(app));
@@ -1366,6 +1397,68 @@ test('item order books expand independently by five, retain per-level quantities
     assert.equal(app.document.querySelector('[data-see-orderbook-side]'), null);
     assert.equal(app.document.querySelector('[data-see-book-extra], [data-see-book-controls], [data-see-book-summary-hidden]'), null);
     assert.equal(app.document.querySelector('#native-sell').hasAttribute('data-see-native-market'), false);
+});
+
+test('repeated polling and mount checks do not recreate unchanged expanded rows or text', async t => {
+    let current = bookData();
+    const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: current } }), 'en-US', { html: nativeBook('sell') + nativeBook('buy') });
+    await waitFor(() => app.document.querySelector('#native-sell button'));
+    const table = app.document.querySelector('#native-sell');
+    const nativeRows = [...table.tBodies[0].rows];
+    table.querySelector('button').click();
+    const body = table.querySelector('[data-see-book-extra]');
+    const rows = [...body.rows];
+    const firstText = rows[0].cells[0].firstElementChild.firstChild;
+    let mutations = [];
+    const observer = new app.window.MutationObserver(records => mutations.push(...records));
+    observer.observe(body, { childList: true, characterData: true, attributes: true, subtree: true });
+    t.after(() => observer.disconnect());
+    const poll = () => app.window.fetch(`/market/orderbook?${new URLSearchParams({ q: 'Load', qp: JSON.stringify([753, '753-Sack of Gems']) })}`);
+    for (let i = 0; i < 4; i++) {
+        app.window.dispatchEvent(new app.window.Event('popstate'));
+        await poll();
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(mutations.length, 0, 'No DOM writes means the native one-shot animation cannot restart');
+    assert.deepEqual([...body.rows], rows);
+    assert.equal(body.rows[0].cells[0].firstElementChild.firstChild, firstText);
+    current = bookData();
+    current.rgCompactSellOrders[11]++;
+    await poll();
+    await waitFor(() => body.rows[0].cells[1].textContent === '8');
+    assert.notEqual(body.rows[0], rows[0]);
+    assert.deepEqual([...body.rows].slice(1), rows.slice(1));
+    assert.deepEqual([...table.tBodies[0].rows], nativeRows);
+    const updated = body.rows[0];
+    mutations = [];
+    for (let i = 0; i < 4; i++) {
+        app.window.dispatchEvent(new app.window.Event('popstate'));
+        await poll();
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(mutations.length, 0);
+    assert.equal(body.rows[0], updated);
+});
+
+test('removing a price level keeps surviving row nodes and updates the remainder only when needed', async t => {
+    let current = bookData();
+    const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: current } }), 'en-US', { html: nativeBook('sell') });
+    await waitFor(() => app.document.querySelector('#native-sell button'));
+    app.document.querySelector('#native-sell button').click();
+    const body = app.document.querySelector('[data-see-book-extra]');
+    const surviving = [...body.querySelectorAll('tr[data-price]')].slice(1);
+    current = bookData();
+    current.rgCompactSellOrders.splice(10, 2);
+    const poll = () => app.window.fetch(`/market/orderbook?${new URLSearchParams({ q: 'Load', qp: JSON.stringify([753, '753-Sack of Gems']) })}`);
+    await poll();
+    await waitFor(() => body.querySelector('tr[data-price]')?.dataset.price === '306');
+    assert.deepEqual([...body.querySelectorAll('tr[data-price]')].slice(0, 4), surviving);
+    const visible = [...body.querySelectorAll('tr[data-price]')];
+    const oldRemainder = body.querySelector('.see-book-remainder');
+    current.rgCompactSellOrders[25]++;
+    await poll();
+    await waitFor(() => body.querySelector('.see-book-remainder') !== oldRemainder);
+    assert.deepEqual([...body.querySelectorAll('tr[data-price]')], visible);
 });
 
 test('item own listings reuse selection, filtering, sorting, totals and direct repricing while excluding other items', async t => {
