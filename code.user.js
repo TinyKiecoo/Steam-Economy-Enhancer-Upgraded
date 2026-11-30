@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.2
+// @version            7.8.3
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -165,6 +165,8 @@
             Underpriced: ['价格偏低', 'Заниженная цена'],
             'Fair price': ['价格适中', 'Справедливая цена'],
             'Price not checked': ['价格尚未检查', 'Цена не проверена'],
+            'This item has no order book.': ['此物品没有买卖订单簿。', 'Для этого предмета нет книги заявок.'],
+            'No order book; skipped': ['无买卖订单簿；已跳过', 'Нет книги заявок; пропущено'],
             'Calculated price: {p0} · {p1}': ['计算价格：{p0} · {p1}', 'Расчётная цена: {p0} · {p1}'],
             'SEE settings': ['SEE 设置', 'Настройки SEE'],
             'Save settings': ['保存设置', 'Сохранить настройки'],
@@ -1598,9 +1600,18 @@
         function priceIdentity(row) {
             const parts = new URL(row.href, location.origin).pathname.split('/');
             const appid = Number(row.description.appid || parts[3]);
-            const name = row.description.market_hash_name || decodeURIComponent(parts[4] || '');
+            const describedName = row.description.market_hash_name || row.description.market_bucket_id;
+            const name = describedName || decodeURIComponent(parts[4] || '');
             const currency = Number(row.currency) >= 2000 ? Number(row.currency) - 2000 : Number(row.currency);
-            return { appid, name, currency, key: JSON.stringify([appid, name, currency]) };
+            return { appid, name: !describedName && isGroupName(name) ? null : name, currency, key: JSON.stringify([appid, name, currency]) };
+        }
+
+        function isGroupName(name) {
+            return /^G[0-9a-f]+$/i.test(name || '');
+        }
+
+        function hasOrderBook(row, state) {
+            return ![false, 0, '0'].includes(row.description.commodity) && state?.item?.commodity !== false;
         }
 
         function listingLimits(row, fees, wallet) {
@@ -1673,7 +1684,7 @@
 
         function renderPriceRating(row, cell) {
             cell.dataset.seePriceRating = priceRating(row);
-            cell.title = row.referencePrice == null
+            cell.title = !hasOrderBook(row) ? t('This item has no order book.') : row.referencePrice == null
                 ? t('Price not checked')
                 : t('Calculated price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
         }
@@ -1721,6 +1732,9 @@
             };
             try {
                 for (const row of state.rows) {
+                    if (!hasOrderBook(row, state)) {
+                        continue;
+                    }
                     const { appid, name, currency, key } = priceIdentity(row);
                     if (!appid || !name || !currency) {
                         failed++;
@@ -1732,7 +1746,7 @@
                     groups.get(key).rows.push(row);
                 }
                 if (!groups.size) {
-                    state.pricingNotice = t('Some prices could not be checked.');
+                    state.pricingNotice = failed ? t('Some prices could not be checked.') : t('This item has no order book.');
                     publish();
                     return;
                 }
@@ -2041,6 +2055,11 @@
                     for (const row of rows) {
                         controller.signal.throwIfAborted();
                         state.controller.signal.throwIfAborted();
+                        if (!hasOrderBook(row, state)) {
+                            const tr = body.insertRow();
+                            tr.append(element('td', row.name), element('td', row.priceText), element('td', '—'), element('td', '—'), element('td', '—'), element('td', t('No order book; skipped')));
+                            continue;
+                        }
                         const identity = priceIdentity(row);
                         if (!identity.appid || !identity.name || !identity.currency) {
                             throw new Error(t('Cannot determine the item identity or matching wallet currency.'));
@@ -2700,6 +2719,7 @@
             const kind = path.match(/^\/market\/(activelistings|buyorders|history)$/)?.[1];
             if (view?.path === path && view.host.isConnected) {
                 if (view.item) {
+                    refreshItemBook(view);
                     attachItemTables(view);
                 }
                 return;
@@ -2751,12 +2771,98 @@
                 || path === `/market/listings/${item.appid}/${encodeURIComponent(item.name)}`;
         }
 
-        function itemLoaderData() {
+        function marketLoaderData() {
             try {
-                return (unsafeWindow.SSR?.loaderData || []).map(data => typeof data === 'string' ? JSON.parse(data) : data).find(data => data?.myOrders) || {};
+                const ssr = unsafeWindow.SSR || JSON.parse(document.getElementById('valve-ssr-data')?.textContent || 'null');
+                return (ssr?.loaderData || []).flatMap(data => {
+                    try {
+                        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+                        return parsed && typeof parsed === 'object' ? [parsed] : [];
+                    } catch {
+                        return [];
+                    }
+                });
             } catch {
-                return {};
+                return [];
             }
+        }
+
+        function itemLoaderData(appid, name) {
+            return marketLoaderData().find(data => (data.myOrders || data.bCommodity != null || data.buckets)
+                && (data.appid == null || Number(data.appid) === appid)
+                && (!data.listingQuery?.strItemName || data.listingQuery.strItemName === name)) || {};
+        }
+
+        function itemBookDetails(appid, name) {
+            const loader = itemLoaderData(appid, name);
+            const description = readMarketSeed().queries.find(query => query.queryKey[0] === 'market' && query.queryKey[1] === 'description'
+                && Number(query.queryKey[2]) === appid && [query.queryKey[3], query.state.data?.market_bucket_group_id].includes(name))?.state.data;
+            return {
+                bookName: loader.initialSelectedBucketID || description?.market_hash_name || (!isGroupName(name) ? name : null),
+                commodity: loader.bCommodity ?? description?.commodity,
+                buckets: (loader.buckets || []).map(bucket => bucket.bucket_id)
+            };
+        }
+
+        function refreshItemBook(state) {
+            if (state.controller.signal.aborted) {
+                return;
+            }
+            const details = itemBookDetails(state.item.appid, state.item.name);
+            if (details.commodity != null) {
+                state.item.commodity = ![false, 0, '0'].includes(details.commodity);
+            }
+            state.item.buckets = details.buckets;
+            if (state.item.commodity === false) {
+                state.orderBook = null;
+                state.books.forEach(detachItemBook);
+                state.books = [];
+                state.bookError?.remove();
+                return;
+            }
+            state.item.bookName ||= details.bookName;
+            const name = state.item.bookName;
+            if (!name || state.requestedBook === name) {
+                return;
+            }
+            state.requestedBook = name;
+            const seeded = readMarketSeed().queries.find(query => query.queryKey[0] === 'market' && query.queryKey[1] === 'orderbook'
+                && Number(query.queryKey[2]) === state.item.appid && query.queryKey[3] === name)?.state.data;
+            if (seeded) {
+                state.receiveBook(seeded);
+                return;
+            }
+            loadOrderBook(state, state.item.appid, name).then(book => state.item.bookName === name && state.receiveBook(book)).catch(error => {
+                if (!state.controller.signal.aborted && state.item.commodity !== false && !state.orderBook) {
+                    state.books.forEach(detachItemBook);
+                    state.books = [];
+                    state.bookError = element('p', t('Order book expansion unavailable: {p0}', { p0: error.message }), 'see-status');
+                    state.host.append(state.bookError);
+                }
+            });
+        }
+
+        function orderBookFormatter(template, currency) {
+            const id = Number(currency) >= 2000 ? Number(currency) - 2000 : Number(currency);
+            const format = marketLoaderData().map(data => data.filterConfig?.currency).find(format => Number(format?.eCurrency) === id);
+            const sample = template.cells[0].textContent.match(/^(.*?)(\d(?:[\d.,\p{Z}]*\d)?)(.*?)$/u);
+            if (!format && !sample) {
+                return value => money(value, currency);
+            }
+            const decimal = sample?.[2].match(/([.,])(\d{1,2})$/);
+            const digits = format ? format.bWholeUnitsOnly ? 0 : 2 : decimal?.[2].length || 0;
+            const decimalSymbol = format?.strDecimalSymbol ?? decimal?.[1] ?? '.';
+            const thousands = format?.strThousandsSeparator ?? sample?.[2].slice(0, decimal?.index ?? sample[2].length).match(/[^\d]+/)?.[0]
+                ?? new Intl.NumberFormat(locale).formatToParts(1000).find(part => part.type === 'group')?.value ?? ',';
+            return value => {
+                const [whole, fraction] = (Number(value) / 100).toFixed(digits).split('.');
+                const number = whole.replace(/\B(?=(\d{3})+(?!\d))/g, thousands) + (fraction == null ? '' : decimalSymbol + fraction);
+                if (!format) {
+                    return sample[1] + number + sample[3];
+                }
+                const space = format.bSpaceForSymbol ? ' ' : '';
+                return format.bSuffixSymbol ? number + space + format.strSymbol : format.strSymbol + space + number;
+            };
         }
 
         function renderItemBook(state, book) {
@@ -2786,15 +2892,16 @@
             const expanded = depth > nativeCount;
             summary?.toggleAttribute('data-see-book-summary-hidden', expanded);
             const template = nativeRows[0];
+            const formatPrice = orderBookFormatter(template, data.eCurrency);
             book.body.replaceChildren();
             for (const level of levels.slice(nativeCount, depth)) {
-                const tr = itemBookRow(template, money(level.price, data.eCurrency), level.quantity.toLocaleString(locale));
+                const tr = itemBookRow(template, formatPrice(level.price), level.quantity.toLocaleString(locale));
                 tr.dataset.price = String(level.price);
                 book.body.append(tr);
             }
             const rest = levels.slice(depth);
             if (expanded && rest.length) {
-                const tr = itemBookRow(summary || template, t('{p0} or {p1}', { p0: money(rest[0].price, data.eCurrency), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale));
+                const tr = itemBookRow(summary || template, t('{p0} or {p1}', { p0: formatPrice(rest[0].price), p1: book.side === 'sell' ? t('more') : t('less') }), rest.reduce((sum, level) => sum + level.quantity, 0).toLocaleString(locale));
                 tr.classList.add('see-book-remainder');
                 book.body.append(tr);
             }
@@ -2935,11 +3042,10 @@
             } else {
                 anchor.prepend(host);
             }
-            const state = { path, host, item: { appid, name }, controller: new AbortController(), books: [], ownStates: [] };
+            const state = { path, host, item: { appid, name, ...itemBookDetails(appid, name) }, controller: new AbortController(), books: [], ownStates: [] };
             view = state;
-            const receive = result => {
-                const book = result?.data?.success ? result.data.data : null;
-                if (!state.controller.signal.aborted && book && Array.isArray(book.rgCompactSellOrders) && Array.isArray(book.rgCompactBuyOrders)) {
+            state.receiveBook = book => {
+                if (!state.controller.signal.aborted && state.item.commodity !== false && book && Array.isArray(book.rgCompactSellOrders) && Array.isArray(book.rgCompactBuyOrders)) {
                     state.orderBook = book;
                     state.bookError?.remove();
                     attachItemTables(state);
@@ -2952,8 +3058,17 @@
                 try {
                     const url = new URL(typeof args[0] === 'string' || args[0] instanceof URL ? args[0] : args[0].url, location.origin);
                     const query = JSON.parse(url.searchParams.get('qp') || 'null');
-                    if (url.origin === location.origin && url.pathname === '/market/orderbook' && url.searchParams.get('q') === 'Load' && Number(query?.[0]) === appid && query?.[1] === name) {
-                        promise.then(response => response.ok && response.clone().json().then(receive)).catch(() => {});
+                    if (url.origin === location.origin && url.pathname === '/market/orderbook' && url.searchParams.get('q') === 'Load' && Number(query?.[0]) === appid
+                        && state.item.commodity !== false && typeof query?.[1] === 'string'
+                        && (query[1] === state.item.bookName || state.item.buckets.includes(query[1]) || !state.item.bookName && isGroupName(name))) {
+                        const bookName = query[1];
+                        state.item.bookName = bookName;
+                        state.requestedBook = bookName;
+                        promise.then(response => response.ok && response.clone().json().then(result => {
+                            if (state.item.bookName === bookName && result?.data?.success) {
+                                state.receiveBook(result.data.data);
+                            }
+                        })).catch(() => {});
                     }
                 } catch {
                     // Unrelated fetches keep their original behavior.
@@ -2966,21 +3081,13 @@
                     unsafeWindow.fetch = originalFetch;
                 }
             };
-            const loader = itemLoaderData();
+            const loader = itemLoaderData(appid, name);
             const myOrders = loader.myOrders;
             if (myOrders?.rgSellOrders?.length || myOrders?.rgBuyOrders?.length) {
                 mountItemOrders(state, myOrders);
             }
             attachItemTables(state);
-            loadOrderBook(state, appid, name).then(book => receive({ data: { success: true, data: book } })).catch(error => {
-                if (!state.controller.signal.aborted && !state.orderBook) {
-                    // Keep working native tables visible when the initial read fails.
-                    state.books.forEach(detachItemBook);
-                    state.books = [];
-                    state.bookError = element('p', t('Order book expansion unavailable: {p0}', { p0: error.message }), 'see-status');
-                    host.append(state.bookError);
-                }
-            });
+            refreshItemBook(state);
         }
 
         injectCss(`

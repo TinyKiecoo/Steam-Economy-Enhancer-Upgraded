@@ -1190,15 +1190,146 @@ test('invalid fee rules and changed currencies never enable bulk submission', as
     }
 });
 
-function nativeBook(side, book = bookData()) {
+function nativeBook(side, book = bookData(), formatPrice = price => `HK$${(price / 100).toFixed(2)}`) {
     const compact = book[side === 'sell' ? 'rgCompactSellOrders' : 'rgCompactBuyOrders'];
     const count = compact.length / 2;
     const visible = count > 6 ? 5 : count;
     const row = (price, quantity, className) => `<tr class="${className}"><td class="native-price"><span class="native-value">${price}</span></td><td class="native-quantity"><span class="native-value">${quantity}</span></td></tr>`;
-    return `<table id="native-${side}" class="native-orders"><thead><tr><th><span class="native-heading">Price</span></th><th><span class="native-heading">Quantity</span></th></tr></thead><tbody>${Array.from({ length: visible }, (_, i) => row(`HK$${(compact[i * 2] / 100).toFixed(2)}`, compact[i * 2 + 1], 'native-level')).join('')}${visible < count ? row(`HK$${(compact[visible * 2] / 100).toFixed(2)} or ${side === 'sell' ? 'more' : 'less'}`, compact.filter((_, i) => i % 2 && i > visible * 2).reduce((a, b) => a + b, 0), 'native-summary') : ''}</tbody></table>`;
+    return `<table id="native-${side}" class="native-orders"><thead><tr><th><span class="native-heading">Price</span></th><th><span class="native-heading">Quantity</span></th></tr></thead><tbody>${Array.from({ length: visible }, (_, i) => row(formatPrice(compact[i * 2]), compact[i * 2 + 1], 'native-level')).join('')}${visible < count ? row(`${formatPrice(compact[visible * 2])} or ${side === 'sell' ? 'more' : 'less'}`, compact.filter((_, i) => i % 2 && i > visible * 2).reduce((a, b) => a + b, 0), 'native-summary') : ''}</tbody></table>`;
 }
 
 const priceLevelCount = table => table.querySelectorAll('tbody tr:not(.native-summary):not(.see-book-remainder)').length;
+
+test('CS2 group URLs resolve the selected commodity bucket and observe its native live requests', async t => {
+    const name = 'Operation Breakout Weapon Case';
+    let current = bookData();
+    const app = boot(t, 'listings/730/G18B21F3004', [], url => {
+        assert.equal(url.pathname, '/market/orderbook');
+        assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [730, name]);
+        return response({ data: { success: true, data: current } });
+    }, 'en-US', {
+        html: nativeBook('sell') + nativeBook('buy'),
+        loaderData: [false, JSON.stringify({ appid: 730, bCommodity: true, listingQuery: { appid: 730, strItemName: 'G18B21F3004' }, initialSelectedBucketID: name, buckets: [{ bucket_id: name }], myOrders: null })]
+    });
+    await waitFor(() => app.document.querySelectorAll('[data-see-orderbook-side]').length === 2);
+    const sell = app.document.querySelector('#native-sell');
+    sell.querySelector('button').click();
+    assert.equal(priceLevelCount(sell), 10);
+    current = bookData(400);
+    const replacement = new app.window.DOMParser().parseFromString(nativeBook('sell', current), 'text/html');
+    sell.tBodies[0].replaceWith(replacement.querySelector('tbody'));
+    await app.window.fetch(`/market/orderbook?${new URLSearchParams({ q: 'Load', qp: JSON.stringify([730, name]) })}`);
+    await waitFor(() => sell.querySelector('tr[data-price]')?.dataset.price === '405');
+    assert.equal(priceLevelCount(sell), 10);
+    assert.equal(app.calls.length, 2);
+});
+
+test('CS2 descriptions and existing SSR order books work when only the embedded SSR payload is available', async t => {
+    const name = 'Operation Breakout Weapon Case';
+    const queries = [
+        { queryKey: ['market', 'description', 730, name], state: { data: { appid: 730, commodity: true, market_hash_name: name, market_bucket_group_id: 'G18B21F3004' } } },
+        { queryKey: ['market', 'orderbook', 730, name], state: { data: bookData() } }
+    ];
+    const app = boot(t, 'listings/730/G18B21F3004', queries, undefined, 'en-US', { html: nativeBook('sell') + nativeBook('buy'), ssrElement: true });
+    await waitFor(() => app.document.querySelectorAll('[data-see-orderbook-side]').length === 2);
+    app.document.querySelector('#native-sell button').click();
+    assert.equal(priceLevelCount(app.document.querySelector('#native-sell')), 10);
+    assert.equal(app.calls.length, 0);
+});
+
+test('unresolved CS2 groups wait for metadata or a native request instead of requesting the group ID', async t => {
+    const name = 'Operation Breakout Weapon Case';
+    for (const update of ['metadata', 'native']) {
+        const app = boot(t, 'listings/730/G18B21F3004', [], url => {
+            assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [730, name]);
+            return response({ data: { success: true, data: bookData() } });
+        }, 'en-US', { html: nativeBook('sell') + nativeBook('buy') });
+        assert.equal(app.calls.length, 0);
+        if (update === 'metadata') {
+            app.window.SSR.loaderData = [JSON.stringify({ appid: 730, bCommodity: true, initialSelectedBucketID: name, buckets: [{ bucket_id: name }] })];
+            app.window.dispatchEvent(new app.window.Event('popstate'));
+        } else {
+            await app.window.fetch(`/market/orderbook?${new URLSearchParams({ q: 'Load', qp: JSON.stringify([730, name]) })}`);
+        }
+        await waitFor(() => app.document.querySelector('[data-see-orderbook-side]'));
+        assert.equal(app.calls.length, 1);
+        assert.doesNotMatch(app.document.querySelector('#see-modern-market').textContent, /unavailable/);
+    }
+});
+
+test('non-commodity CS2 pages preserve individual listings and make no order-book requests', t => {
+    for (const source of ['loader', 'description']) {
+        const name = 'M4A1-S | Cyrex (Factory New)';
+        const html = `<div id="individual-listings"><article>Unique skin listing</article></div>${nativeBook('sell')}`;
+        const queries = source === 'description' ? [{ queryKey: ['market', 'description', 730, name], state: { data: { market_hash_name: name, market_bucket_group_id: 'G183C20E8023004', commodity: false } } }] : [];
+        const app = boot(t, 'listings/730/G183C20E8023004', queries, undefined, 'en-US', {
+            html,
+            loaderData: source === 'loader' ? [false, { appid: 730, bCommodity: false, initialSelectedBucketID: null, initialFallbackBucketID: name, buckets: [{ bucket_id: name }], myOrders: null }] : []
+        });
+        assert.equal(app.calls.length, 0);
+        assert.equal(app.document.querySelector('#individual-listings').outerHTML, '<div id="individual-listings"><article>Unique skin listing</article></div>');
+        assert.equal(app.document.querySelector('[data-see-orderbook-side], [data-see-book-controls]'), null);
+        assert.doesNotMatch(app.document.querySelector('#see-modern-market').textContent, /unavailable/);
+    }
+});
+
+test('price checks and repricing skip non-commodity listings without any extra reads', async t => {
+    for (const mixed of [false, true]) {
+        const unique = entry('1', 400, { name: 'M4A1-S | Cyrex (Factory New)', type: 'Covert Rifle' });
+        Object.assign(unique.description, { appid: 730, commodity: false, market_hash_name: unique.description.name, market_bucket_group_id: 'G183C20E8023004' });
+        const commodity = entry('2', 400, { name: 'Operation Breakout Weapon Case', type: 'Container' });
+        Object.assign(commodity.description, { appid: 730, commodity: true, market_hash_name: commodity.description.name, market_bucket_group_id: 'G18B21F3004' });
+        const normal = pricingService();
+        const app = boot(t, 'activelistings', [query('activelistings', mixed ? [unique, commodity] : [unique])], (url, options) => {
+            if (url.pathname === '/market/orderbook') {
+                assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [730, commodity.description.name]);
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true });
+        await waitFor(() => mixed ? pricingDone(app) : app.document.querySelector('.see-price-status').textContent === 'This item has no order book.');
+        assert.match(app.rows()[0].querySelector('td[title]').title, /This item has no order book/);
+        const requests = app.calls.length;
+        assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, mixed ? 1 : 0);
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('listings ready'));
+        assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /No order book; skipped/);
+        assert.equal(app.calls.length, requests);
+        const apply = [...app.document.querySelectorAll('.see-reprice-dialog button')].find(button => button.textContent === 'Apply price changes');
+        assert.equal(apply.disabled, !mixed);
+    }
+});
+
+test('expanded order books follow Steam currency spacing, symbol placement, separators and precision', async t => {
+    const formats = [
+        { eCurrency: 29, strSymbol: 'HK$', bSpaceForSymbol: true, bSuffixSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: 'HK$ 1,234.00', expected: 'HK$ 1,234.05' },
+        { eCurrency: 1, strSymbol: '$', bSpaceForSymbol: false, bSuffixSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: '$1,234.00', expected: '$1,234.05' },
+        { eCurrency: 3, strSymbol: '€', bSpaceForSymbol: true, bSuffixSymbol: true, bWholeUnitsOnly: false, strDecimalSymbol: ',', strThousandsSeparator: '.', sample: '1.234,00 €', expected: '1.234,05 €' },
+        { eCurrency: 5, strSymbol: 'руб.', bSpaceForSymbol: true, bSuffixSymbol: true, bWholeUnitsOnly: false, strDecimalSymbol: ',', strThousandsSeparator: ' ', sample: '1 234,00 руб.', expected: '1 234,05 руб.' },
+        { eCurrency: 8, strSymbol: '¥', bSpaceForSymbol: true, bSuffixSymbol: false, bWholeUnitsOnly: true, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: '¥ 1,234', expected: '¥ 1,234' }
+    ];
+    for (const format of formats) {
+        const book = { ...bookData(123400), eCurrency: format.eCurrency };
+        const html = nativeBook('sell', book).replaceAll('HK$1234.00', format.sample);
+        const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: book } }), 'en-US', { html, loaderData: [{ filterConfig: { currency: format } }] });
+        await waitFor(() => app.document.querySelector('#native-sell button'));
+        const table = app.document.querySelector('#native-sell');
+        const original = table.tBodies[0].rows[0].outerHTML;
+        table.querySelector('button').click();
+        assert.equal(table.querySelector('[data-see-book-extra] tr td').textContent, format.expected);
+        assert.equal(table.tBodies[0].rows[0].outerHTML, original);
+        assert.ok(table.querySelector('.see-book-remainder td').textContent.endsWith(' or more'));
+    }
+});
+
+test('order-book formatting falls back to the native symbol and whitespace when currency metadata is absent', async t => {
+    const book = bookData(123400);
+    const format = price => `HK$\u00a0${(price / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: book } }), 'ru-RU', { html: nativeBook('sell', book, format) });
+    await waitFor(() => app.document.querySelector('#native-sell button'));
+    app.document.querySelector('#native-sell button').click();
+    assert.equal(app.document.querySelector('[data-see-book-extra] tr td').textContent, 'HK$\u00a01,234.05');
+});
 
 test('item order books expand independently by five, retain per-level quantities and consume native live updates', async t => {
     let current = bookData();
