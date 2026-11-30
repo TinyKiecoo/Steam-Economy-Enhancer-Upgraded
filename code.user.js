@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.0
+// @version            7.8.1
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -63,6 +63,70 @@
     $.noConflict(true);
     const { t, locale } = createI18n();
 
+    //#region Settings
+    const SETTING_MIN_NORMAL_PRICE = 'SETTING_MIN_NORMAL_PRICE';
+    const SETTING_MAX_NORMAL_PRICE = 'SETTING_MAX_NORMAL_PRICE';
+    const SETTING_MIN_FOIL_PRICE = 'SETTING_MIN_FOIL_PRICE';
+    const SETTING_MAX_FOIL_PRICE = 'SETTING_MAX_FOIL_PRICE';
+    const SETTING_MIN_MISC_PRICE = 'SETTING_MIN_MISC_PRICE';
+    const SETTING_MAX_MISC_PRICE = 'SETTING_MAX_MISC_PRICE';
+    const SETTING_PRICE_OFFSET = 'SETTING_PRICE_OFFSET';
+    const SETTING_PRICE_MIN_LIST_PRICE = 'SETTING_PRICE_MIN_LIST_PRICE';
+    const SETTING_PRICE_ALGORITHM = 'SETTING_PRICE_ALGORITHM';
+    const SETTING_PRICE_IGNORE_LOWEST_Q = 'SETTING_PRICE_IGNORE_LOWEST_Q';
+    const SETTING_PRICE_HISTORY_HOURS = 'SETTING_PRICE_HISTORY_HOURS';
+    const SETTING_MARKET_PRICE_COLORS = 'SETTING_MARKET_PRICE_COLORS';
+    const SETTING_INVENTORY_PRICE_LABELS = 'SETTING_INVENTORY_PRICE_LABELS';
+    const SETTING_TRADEOFFER_PRICE_LABELS = 'SETTING_TRADEOFFER_PRICE_LABELS';
+    const SETTING_QUICK_SELL_BUTTONS = 'SETTING_QUICK_SELL_BUTTONS';
+    const SETTING_LAST_CACHE = 'SETTING_LAST_CACHE';
+    const inventoryButtonSettings = [
+        ['SELL_ALL', '.sell_all', t('Sell all items')],
+        ['SELL_DUPLICATES', '.sell_all_duplicates', t('Sell all duplicate items')],
+        ['SELL_SELECTED', '.sell_selected', t('Sell selected items automatically')],
+        ['SELL_CARDS', '.sell_all_cards', t('Sell all cards')],
+        ['GEM_SELECTED', '.turn_into_gems', t('Turn selected items into gems')],
+        ['UNPACK_ALL', '.unpack_all_booster_packs', t('Unpack all booster packs')],
+        ['UNPACK_SELECTED', '.unpack_selected_booster_packs', t('Unpack selected booster packs')],
+        ['GEM_DUPLICATES', '.gem_all_duplicates', t('Turn all duplicate items into gems')],
+        ['SELL_CRATES', '.sell_all_crates', t('Sell all crates (TF2)')]
+    ].map(([name, selector, label]) => ({ key: `SETTING_SHOW_${name}`, selector, label }));
+
+    const settingDefaults = {
+        SETTING_MIN_NORMAL_PRICE: 0.05,
+        SETTING_MAX_NORMAL_PRICE: 2.50,
+        SETTING_MIN_FOIL_PRICE: 0.15,
+        SETTING_MAX_FOIL_PRICE: 10,
+        SETTING_MIN_MISC_PRICE: 0.05,
+        SETTING_MAX_MISC_PRICE: 10,
+        SETTING_PRICE_OFFSET: 0.00,
+        SETTING_PRICE_MIN_LIST_PRICE: 0.03,
+        SETTING_PRICE_ALGORITHM: 1,
+        SETTING_PRICE_IGNORE_LOWEST_Q: 1,
+        SETTING_PRICE_HISTORY_HOURS: 12,
+        SETTING_MARKET_PRICE_COLORS: 1,
+        SETTING_INVENTORY_PRICE_LABELS: 1,
+        SETTING_TRADEOFFER_PRICE_LABELS: 1,
+        SETTING_QUICK_SELL_BUTTONS: 1,
+        SETTING_LAST_CACHE: 0,
+        ...Object.fromEntries(inventoryButtonSettings.map(setting => [setting.key, 1]))
+    };
+
+    function getSettingWithDefault(name) {
+        return getLocalStorageItem(name) ?? (name in settingDefaults ? settingDefaults[name] : null);
+    }
+
+    function setSetting(name, value) {
+        setLocalStorageItem(name, value);
+    }
+
+    function applyInventoryButtonSettings() {
+        for (const setting of inventoryButtonSettings) {
+            $(`#inventory_sell_buttons ${setting.selector}`).attr('data-see-inventory-hidden', getSettingWithDefault(setting.key) == 1 ? null : '');
+        }
+    }
+    //#endregion
+
     // The SSR market has neither the legacy DOM nor GetCurrencyCode/g_rgWalletInfo.
     // Keep its initialization ahead of all code which requires those globals.
     if (location.pathname.startsWith('/market')) {
@@ -99,7 +163,12 @@
             Underpriced: ['价格偏低', 'Заниженная цена'],
             'Fair price': ['价格适中', 'Справедливая цена'],
             'Price not checked': ['价格尚未检查', 'Цена не проверена'],
-            'Reference price: {p0} · {p1}': ['参考价：{p0} · {p1}', 'Ориентир: {p0} · {p1}'],
+            'Calculated price: {p0} · {p1}': ['计算价格：{p0} · {p1}', 'Расчётная цена: {p0} · {p1}'],
+            'SEE settings': ['SEE 设置', 'Настройки SEE'],
+            'Save settings': ['保存设置', 'Сохранить настройки'],
+            'Refresh prices': ['刷新价格', 'Обновить цены'],
+            'Enter valid settings. Minimum prices must not exceed maximum prices.': ['请输入有效设置。最低价格不能高于最高价格。', 'Укажите корректные настройки. Минимальная цена не должна превышать максимальную.'],
+            'No valid price within configured limits; skipped': ['设置的价格范围内无有效价格；已跳过', 'Нет допустимой цены в заданных пределах; пропущено'],
             'Checking prices: {p0} / {p1}': ['正在检查价格：{p0} / {p1}', 'Проверка цен: {p0} / {p1}'],
             'Some prices could not be checked.': ['部分价格无法检查。', 'Не удалось проверить некоторые цены.'],
             'Steam price history is unavailable.': ['无法获取 Steam 成交价格历史。', 'История цен Steam недоступна.'],
@@ -266,13 +335,13 @@
                 '修改选中挂单的价格',
                 'Изменение цен выбранных лотов'
             ],
-            'Use the current lowest sell price per item. Asking prices include Steam and publisher fees; rounding may leave the buyer price slightly below the target. All selected items, including filtered-out items, appear here.': [
-                '按当前市场最低卖价重新定价。卖价包含 Steam 和发行商手续费，取整后可能略低于目标价格。这里列出全部已选物品，包括被筛选条件隐藏的物品。',
-                'Используется текущая минимальная цена продажи за предмет. Цены включают комиссии Steam и издателя; из-за округления итоговая цена может быть немного ниже целевой. Здесь показаны все выбранные предметы, включая скрытые фильтром.'
+            'Use the lowest sell price within your configured minimum and maximum. Prices include fees. Previously checked prices are reused; use Refresh prices for a new snapshot. All selected items, including filtered-out items, appear here.': [
+                '按设置的最低价与最高价范围内的市场最低卖价重新定价，价格包含手续费。复用本页已检查的行情；点击“刷新价格”可获取新行情。这里列出全部已选物品，包括被筛选条件隐藏的物品。',
+                'Используется минимальная цена продажи в заданных пределах с учётом комиссий. Уже проверенные цены используются повторно; для нового снимка нажмите «Обновить цены». Здесь показаны все выбранные предметы, включая скрытые фильтром.'
             ],
-            'Loading fresh prices and fee rules…': [
-                '正在获取最新价格和手续费规则…',
-                'Загрузка актуальных цен и правил расчёта комиссий…'
+            'Preparing prices and fee rules…': [
+                '正在准备价格和手续费规则…',
+                'Подготовка цен и правил расчёта комиссий…'
             ],
             Item: [
                 '物品',
@@ -301,10 +370,6 @@
             'Apply price changes': [
                 '提交改价',
                 'Применить цены'
-            ],
-            'This preview is over one minute old. Close it and prepare a fresh preview.': [
-                '此预览已超过一分钟，请关闭后重新获取价格。',
-                'Предпросмотру более минуты. Закройте его и загрузите актуальные цены.'
             ],
             'Directly update {p0} listing prices shown in this preview?': [
                 '直接修改预览中这 {p0} 项挂单的价格？',
@@ -354,10 +419,6 @@
                 '等待确认，已跳过',
                 'Ожидает подтверждения; пропущено'
             ],
-            'No valid lowest ask; skipped': [
-                '没有有效最低卖价，已跳过',
-                'Нет допустимой минимальной цены; пропущено'
-            ],
             'Unchanged; skipped': [
                 '价格未变，已跳过',
                 'Цена не изменилась; пропущено'
@@ -366,9 +427,9 @@
                 '可提交',
                 'Готово'
             ],
-            '{p0} / {p1} listings ready. Review the prices before applying. Prices are a snapshot taken while preparing this preview.': [
-                '{p0} / {p1} 项挂单可提交。请核对价格后再提交，价格以生成预览时获取的数据为准。',
-                'Готово лотов: {p0} / {p1}. Проверьте цены перед применением. Это снимок цен, полученных при подготовке предпросмотра.'
+            '{p0} / {p1} listings ready. Review the prices before applying. Oldest price check: {p2}.': [
+                '{p0} / {p1} 项挂单可提交。请核对后提交。最早行情检查时间：{p2}。',
+                'Готово лотов: {p0} / {p1}. Проверьте цены перед применением. Самая ранняя проверка цен: {p2}.'
             ],
             'Could not prepare prices: {p0}': [
                 '无法生成价格预览：{p0}',
@@ -981,7 +1042,8 @@
     //#endregion Localization
 
     //#region Market reference pricing
-    // Port of upstream's unoffset market price calculation (Nuklon/SEE v7.3.2).
+    // Based on upstream's unoffset market price calculation (Nuklon/SEE v7.3.2).
+    // Apply user limits after the buy-price floor, so it cannot bypass the maximum.
     // Prices in history are cents; fee conversion is supplied by the caller.
     function calculateMarketReference(history, book, settings, beforeFees, now = Date.now()) {
         let value = 0;
@@ -1022,11 +1084,10 @@
         if (calculated === 0) {
             calculated = settings.maximum;
         }
-        calculated = Math.min(Math.max(calculated, settings.minimum), settings.maximum);
         if (settings.algorithm !== 4 && buyPrice > calculated) {
             calculated = buyPrice;
         }
-        return calculated;
+        return Math.min(Math.max(calculated, settings.minimum), settings.maximum);
     }
     //#endregion Market reference pricing
 
@@ -1040,6 +1101,8 @@
         let view;
         let suppressedPath;
         let scheduled;
+        let settingsBar;
+        let settingsButton;
 
         function readMarketSeed() {
             try {
@@ -1266,6 +1329,10 @@
         async function loadOrders(state, fresh = false) {
             state.priceRun?.controller.abort();
             state.priceRun = null;
+            if (fresh) {
+                state.pricingCache?.controller.abort();
+                state.pricingCache = null;
+            }
             state.pricingNotice = '';
             state.loading = true;
             state.notice = '';
@@ -1493,6 +1560,7 @@
         }
 
         function updateSelection(state) {
+            settingsButton.disabled = orderStates().some(orders => orders.busy);
             const rows = matches(state);
             const count = rows.filter(row => state.selected.has(row.id)).length;
             state.all.checked = rows.length > 0 && count === rows.length;
@@ -1513,8 +1581,8 @@
 
         function pricingSetting(name, fallback) {
             try {
-                const stored = localStorage.getItem(name);
-                const value = stored == null ? fallback : Number(stored);
+                const stored = getSettingWithDefault(name);
+                const value = stored == null || stored === '' ? fallback : Number(stored);
                 return Number.isFinite(value) ? value : fallback;
             } catch {
                 return fallback;
@@ -1523,6 +1591,74 @@
 
         function priceColorsEnabled() {
             return pricingSetting('SETTING_MARKET_PRICE_COLORS', 1) === 1;
+        }
+
+        function priceIdentity(row) {
+            const parts = new URL(row.href, location.origin).pathname.split('/');
+            const appid = Number(row.description.appid || parts[3]);
+            const name = row.description.market_hash_name || decodeURIComponent(parts[4] || '');
+            const currency = Number(row.currency) >= 2000 ? Number(row.currency) - 2000 : Number(row.currency);
+            return { appid, name, currency, key: JSON.stringify([appid, name, currency]) };
+        }
+
+        function listingLimits(row, fees, wallet) {
+            const item = { ...row.description, type: row.description.type || row.type };
+            const category = getIsTradingCard(item) ? getIsFoilTradingCard(item) ? 'FOIL' : 'NORMAL' : 'MISC';
+            const minimum = Math.round(pricingSetting(`SETTING_MIN_${category}_PRICE`, settingDefaults[`SETTING_MIN_${category}_PRICE`]) * 100);
+            const maximum = Math.round(pricingSetting(`SETTING_MAX_${category}_PRICE`, settingDefaults[`SETTING_MAX_${category}_PRICE`]) * 100);
+            if (minimum < 0 || maximum < minimum) {
+                return null;
+            }
+            let low = quoteAtAsk(minimum, fees, wallet);
+            if (!low || low.price < minimum) {
+                low = listingQuote(low ? low.seller + Number(wallet.wallet_currency_increment) : 1, fees, wallet);
+            }
+            const high = quoteAtAsk(maximum, fees, wallet);
+            return high && low.price <= high.price ? { minimum: low.seller, maximum: high.seller } : null;
+        }
+
+        function boundedQuote(row, ask, fees, wallet) {
+            const limits = listingLimits(row, fees, wallet);
+            if (!limits || !Number.isSafeInteger(ask) || ask <= 0) {
+                return null;
+            }
+            const seller = quoteAtAsk(ask, fees, wallet)?.seller ?? 1;
+            return listingQuote(Math.min(Math.max(seller, limits.minimum), limits.maximum), fees, wallet);
+        }
+
+        function cachedPricingData(state, key, load) {
+            const cache = state.pricingCache ||= { controller: new AbortController(), values: new Map(), queue: Promise.resolve(), requested: false };
+            if (!cache.values.has(key)) {
+                const signal = AbortSignal.any([state.controller.signal, cache.controller.signal]);
+                const promise = cache.queue.then(async () => {
+                    signal.throwIfAborted();
+                    if (cache.requested) {
+                        await pause(1000, signal);
+                    }
+                    cache.requested = true;
+                    const value = await load(signal);
+                    signal.throwIfAborted();
+                    return { value, checkedAt: Date.now() };
+                });
+                // Keep failures until an explicit refresh, avoiding retries per duplicate/app.
+                cache.values.set(key, promise);
+                cache.queue = promise.catch(() => {});
+            }
+            return cache.values.get(key);
+        }
+
+        async function pricingSnapshot(state, identity) {
+            const { appid, name, currency, key } = identity;
+            const wallet = (await cachedPricingData(state, 'wallet', signal => loadPricingWallet(state, signal))).value;
+            if (Number(wallet.wallet_currency) !== currency) {
+                throw new Error(t('Order book currency does not match the listing.'));
+            }
+            const fees = (await cachedPricingData(state, `fees:${appid}:${currency}`, signal => loadFeeRules(state, appid, currency, signal))).value;
+            const result = await cachedPricingData(state, `book:${key}`, signal => loadOrderBook(state, appid, name, signal));
+            if (Number(result.value.eCurrency) !== currency) {
+                throw new Error(t('Order book currency does not match the listing.'));
+            }
+            return { wallet, fees, book: result.value, checkedAt: result.checkedAt };
         }
 
         function priceRating(row) {
@@ -1537,7 +1673,7 @@
             cell.dataset.seePriceRating = priceRating(row);
             cell.title = row.referencePrice == null
                 ? t('Price not checked')
-                : t('Reference price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
+                : t('Calculated price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
         }
 
         async function loadPricingWallet(state, signal) {
@@ -1565,28 +1701,31 @@
             state.priceRun = run;
             const signal = AbortSignal.any([state.controller.signal, run.controller.signal]);
             const groups = new Map();
+            const dirty = new Set();
             let completed = 0;
             let failed = 0;
             const publish = () => {
                 if (!signal.aborted && state.priceRun === run && !state.busy) {
                     // Keep checkbox focus and scroll position while background checks finish.
-                    state.priceCells.forEach((cell, row) => renderPriceRating(row, cell));
+                    for (const row of dirty) {
+                        const cell = state.priceCells.get(row);
+                        if (cell) {
+                            renderPriceRating(row, cell);
+                        }
+                    }
+                    dirty.clear();
                     updateSelection(state);
                 }
             };
             try {
                 for (const row of state.rows) {
-                    const parts = new URL(row.href, location.origin).pathname.split('/');
-                    const appid = Number(row.description.appid || parts[3]);
-                    const name = row.description.market_hash_name || decodeURIComponent(parts[4] || '');
-                    const currency = Number(row.currency) >= 2000 ? Number(row.currency) - 2000 : Number(row.currency);
+                    const { appid, name, currency, key } = priceIdentity(row);
                     if (!appid || !name || !currency) {
                         failed++;
                         continue;
                     }
-                    const key = JSON.stringify([appid, name, currency]);
                     if (!groups.has(key)) {
-                        groups.set(key, { appid, name, currency, rows: [] });
+                        groups.set(key, { appid, name, currency, key, rows: [] });
                     }
                     groups.get(key).rows.push(row);
                 }
@@ -1595,8 +1734,7 @@
                     publish();
                     return;
                 }
-                const wallet = await loadPricingWallet(state, signal);
-                const feesByApp = new Map();
+                await cachedPricingData(state, 'wallet', signal => loadPricingWallet(state, signal));
                 for (const group of groups.values()) {
                     signal.throwIfAborted();
                     while (state.busy) {
@@ -1605,25 +1743,13 @@
                     state.pricingNotice = t('Checking prices: {p0} / {p1}', { p0: completed, p1: groups.size });
                     publish();
                     try {
-                        if (Number(wallet.wallet_currency) !== group.currency) {
-                            throw new Error(t('Order book currency does not match the listing.'));
-                        }
-                        const feeKey = JSON.stringify([group.appid, group.currency]);
-                        if (!feesByApp.has(feeKey)) {
-                            feesByApp.set(feeKey, await loadFeeRules(state, group.appid, group.currency, signal));
-                            await pause(1000, signal);
-                        }
-                        const fees = feesByApp.get(feeKey);
-                        const book = await loadOrderBook(state, group.appid, group.name, signal);
-                        if (Number(book.eCurrency) !== group.currency) {
-                            throw new Error(t('Order book currency does not match the listing.'));
-                        }
+                        const { wallet, fees, book } = await pricingSnapshot(state, group);
+                        signal.throwIfAborted();
                         const algorithm = pricingSetting('SETTING_PRICE_ALGORITHM', 1);
                         let history = [];
                         if (algorithm === 1 || algorithm === 4) {
-                            await pause(1000, signal);
                             const params = new URLSearchParams({ appid: group.appid, market_hash_name: group.name });
-                            const response = await jsonRequest(`/market/pricehistory/?${params}`, state, { signal });
+                            const response = (await cachedPricingData(state, `history:${group.key}`, signal => jsonRequest(`/market/pricehistory/?${params}`, state, { signal }))).value;
                             if (!response.success || !Array.isArray(response.prices)) {
                                 throw new Error(t('Steam price history is unavailable.'));
                             }
@@ -1634,20 +1760,22 @@
                         }
                         const beforeFees = price => quoteAtAsk(Math.round(Number(price)), fees, wallet)?.seller ?? 1;
                         for (const row of group.rows) {
-                            const item = { ...row.description, type: row.description.type || row.type };
-                            const category = getIsTradingCard(item) ? getIsFoilTradingCard(item) ? 'FOIL' : 'NORMAL' : 'MISC';
+                            const limits = listingLimits(row, fees, wallet);
+                            if (!limits) {
+                                throw new Error(t('No valid price within configured limits; skipped'));
+                            }
                             const seller = calculateMarketReference(history, book, {
                                 algorithm,
                                 hours: pricingSetting('SETTING_PRICE_HISTORY_HOURS', 12),
                                 ignoreLowest: pricingSetting('SETTING_PRICE_IGNORE_LOWEST_Q', 1) === 1,
-                                minimum: beforeFees(pricingSetting(`SETTING_MIN_${category}_PRICE`, category === 'FOIL' ? 0.15 : 0.05) * 100),
-                                maximum: beforeFees(pricingSetting(`SETTING_MAX_${category}_PRICE`, category === 'NORMAL' ? 2.5 : 10) * 100)
+                                ...limits
                             }, beforeFees);
                             signal.throwIfAborted();
                             if (state.priceRun !== run) {
                                 return;
                             }
                             row.referencePrice = listingQuote(seller, fees, wallet).price;
+                            dirty.add(row);
                         }
                     } catch (error) {
                         if (signal.aborted || [401, 403, 429].includes(error.status)) {
@@ -1657,9 +1785,6 @@
                     }
                     completed++;
                     publish();
-                    if (completed < groups.size) {
-                        await pause(1000, signal);
-                    }
                 }
                 state.pricingNotice = failed ? t('Some prices could not be checked.') : t('Price check complete. Red: overpriced; yellow: underpriced; green: fair.');
             } catch (error) {
@@ -1667,6 +1792,7 @@
                     state.pricingNotice = t('Price check stopped: {p0} Refresh to retry.', { p0: error.message });
                 }
             } finally {
+                run.done = true;
                 publish();
             }
         }
@@ -1812,13 +1938,15 @@
             if (state.loading || state.busy || !rows.length) {
                 return;
             }
+            const resumeChecking = state.priceRun && !state.priceRun.done;
+            state.priceRun?.controller.abort();
             state.busy = true;
             renderOrders(state);
             const controller = new AbortController();
             const dialog = element('dialog', null, 'see-market-dialog see-reprice-dialog');
             dialog.append(element('h3', t('Reprice selected listings')));
-            dialog.append(element('p', t('Use the current lowest sell price per item. Asking prices include Steam and publisher fees; rounding may leave the buyer price slightly below the target. All selected items, including filtered-out items, appear here.')));
-            const message = element('p', t('Loading fresh prices and fee rules…'), 'see-status');
+            dialog.append(element('p', t('Use the lowest sell price within your configured minimum and maximum. Prices include fees. Previously checked prices are reused; use Refresh prices for a new snapshot. All selected items, including filtered-out items, appear here.')));
+            const message = element('p', '', 'see-status');
             dialog.append(message);
             const preview = makeTable({ host: dialog });
             const header = preview.createTHead().insertRow();
@@ -1827,19 +1955,15 @@
             const controls = element('div', null, 'see-toolbar');
             dialog.append(controls);
             let submitting = false;
-            let preparedAt;
+            let refreshed = false;
             const prepared = [];
             const save = button(t('Apply price changes'), async () => {
-                if (Date.now() - preparedAt > 60000) {
-                    save.disabled = true;
-                    message.textContent = t('This preview is over one minute old. Close it and prepare a fresh preview.');
-                    return;
-                }
                 if (!unsafeWindow.confirm(t('Directly update {p0} listing prices shown in this preview?', { p0: prepared.length }))) {
                     return;
                 }
                 submitting = true;
                 save.disabled = true;
+                refresh.disabled = true;
                 close.disabled = true;
                 let completed = 0;
                 let confirmations = 0;
@@ -1868,9 +1992,11 @@
                 } finally {
                     submitting = false;
                     close.disabled = false;
+                    refresh.disabled = false;
                 }
             }, controls);
             save.disabled = true;
+            const refresh = button(t('Refresh prices'), () => preparePrices(true), controls);
             const close = button(t('Close'), () => dialog.close(), controls);
             dialog.addEventListener('cancel', event => {
                 if (submitting) {
@@ -1883,54 +2009,62 @@
                 state.busy = false;
                 if (!state.controller.signal.aborted) {
                     renderOrders(state);
+                    if (resumeChecking || refreshed) {
+                        checkListingPrices(state);
+                    }
                 }
             }, { once: true });
             state.host.append(dialog);
             dialog.showModal();
-            try {
-                const wallet = await loadPricingWallet(state, controller.signal);
-                const cache = new Map();
-                const feeCache = new Map();
-                for (const row of rows) {
-                    if (controller.signal.aborted) {
-                        return;
-                    }
-                    const tr = body.insertRow();
-                    tr.append(element('td', row.name), element('td', row.priceText));
-                    const currency = Number(row.currency) >= 2000 ? Number(row.currency) - 2000 : Number(row.currency);
-                    const appid = Number(row.description.appid);
-                    const name = row.description.market_hash_name;
-                    if (!currency || !appid || !name || Number(wallet.wallet_currency) !== currency) {
-                        throw new Error(t('Cannot determine the item identity or matching wallet currency.'));
-                    }
-                    const key = JSON.stringify([appid, name, currency]);
-                    if (!cache.has(key)) {
-                        const book = await loadOrderBook(state, appid, name, controller.signal);
-                        if (Number(book.eCurrency) !== currency) {
-                            throw new Error(t('Order book currency does not match the listing.'));
-                        }
-                        const feeKey = JSON.stringify([appid, currency]);
-                        if (!feeCache.has(feeKey)) {
-                            feeCache.set(feeKey, await loadFeeRules(state, appid, currency, controller.signal));
-                        }
-                        const fees = feeCache.get(feeKey);
-                        cache.set(key, { ask: Number(book.amtMinSellOrder), fees });
-                        await pause(1000, controller.signal);
-                    }
-                    const { ask, fees } = cache.get(key);
-                    const quote = Number.isSafeInteger(ask) && ask > 0 ? quoteAtAsk(ask, fees, wallet) : null;
-                    const status = element('td', row.pendingConfirmation ? t('Pending confirmation; skipped') : !quote ? t('No valid lowest ask; skipped') : quote.seller === row.seller ? t('Unchanged; skipped') : t('Ready'));
-                    tr.append(element('td', ask > 0 ? money(ask, currency) : '—'), element('td', quote ? money(quote.price, currency) : '—'), element('td', quote ? money(quote.seller, currency) : '—'), status);
-                    if (quote && !row.pendingConfirmation && quote.seller !== row.seller) {
-                        prepared.push({ row, quote, fees, wallet, status });
+            preparePrices();
+
+            async function preparePrices(fresh = false) {
+                save.disabled = true;
+                refresh.disabled = true;
+                prepared.length = 0;
+                body.replaceChildren();
+                message.textContent = t('Preparing prices and fee rules…');
+                const timestamps = [];
+                if (fresh) {
+                    refreshed = true;
+                    const values = state.pricingCache?.values;
+                    values?.delete('wallet');
+                    for (const row of rows) {
+                        const identity = priceIdentity(row);
+                        values?.delete(`fees:${identity.appid}:${identity.currency}`);
+                        values?.delete(`book:${identity.key}`);
                     }
                 }
-                preparedAt = Date.now();
-                message.textContent = t('{p0} / {p1} listings ready. Review the prices before applying. Prices are a snapshot taken while preparing this preview.', { p0: prepared.length, p1: rows.length });
-                save.disabled = !prepared.length;
-            } catch (error) {
-                if (!controller.signal.aborted && !state.controller.signal.aborted) {
-                    message.textContent = t('Could not prepare prices: {p0}', { p0: error.message });
+                try {
+                    for (const row of rows) {
+                        controller.signal.throwIfAborted();
+                        state.controller.signal.throwIfAborted();
+                        const identity = priceIdentity(row);
+                        if (!identity.appid || !identity.name || !identity.currency) {
+                            throw new Error(t('Cannot determine the item identity or matching wallet currency.'));
+                        }
+                        const { wallet, fees, book, checkedAt } = await pricingSnapshot(state, identity);
+                        controller.signal.throwIfAborted();
+                        state.controller.signal.throwIfAborted();
+                        timestamps.push(checkedAt);
+                        const ask = Number(book.amtMinSellOrder);
+                        const quote = boundedQuote(row, ask, fees, wallet);
+                        const tr = body.insertRow();
+                        const status = element('td', row.pendingConfirmation ? t('Pending confirmation; skipped') : !quote ? t('No valid price within configured limits; skipped') : quote.seller === row.seller ? t('Unchanged; skipped') : t('Ready'));
+                        tr.append(element('td', row.name), element('td', row.priceText), element('td', ask > 0 ? money(ask, identity.currency) : '—'), element('td', quote ? money(quote.price, identity.currency) : '—'), element('td', quote ? money(quote.seller, identity.currency) : '—'), status);
+                        if (quote && !row.pendingConfirmation && quote.seller !== row.seller) {
+                            prepared.push({ row, quote, fees, wallet, status });
+                        }
+                    }
+                    const oldest = timestamps.length ? new Date(Math.min(...timestamps)).toLocaleString(locale) : '—';
+                    message.textContent = t('{p0} / {p1} listings ready. Review the prices before applying. Oldest price check: {p2}.', { p0: prepared.length, p1: rows.length, p2: oldest });
+                    save.disabled = !prepared.length;
+                } catch (error) {
+                    if (!controller.signal.aborted && !state.controller.signal.aborted) {
+                        message.textContent = t('Could not prepare prices: {p0}', { p0: error.message });
+                    }
+                } finally {
+                    refresh.disabled = false;
                 }
             }
         }
@@ -2466,9 +2600,65 @@
                 view = null;
             }
             document.querySelectorAll('[data-see-native-market]').forEach(node => node.removeAttribute('data-see-native-market'));
+            if (settingsButton) {
+                settingsButton.disabled = false;
+            }
+        }
+
+        function orderStates() {
+            return view?.ownStates || (view && view.kind !== 'history' ? [view] : []);
+        }
+
+        function openMarketSettings() {
+            if (orderStates().some(state => state.busy) || settingsBar.querySelector('dialog')) {
+                return;
+            }
+            const dialog = element('dialog', null, 'see-market-dialog see-settings-dialog');
+            dialog.append(element('h3', t('SEE settings')));
+            const form = createSettingsForm();
+            dialog.append(form);
+            const message = element('p', '', 'see-status');
+            const controls = element('div', null, 'see-toolbar');
+            dialog.append(message, controls);
+            button(t('Save settings'), () => {
+                const invalid = [...form.querySelectorAll('input, select')].some(field => !field.checkValidity())
+                    || ['NORMAL', 'FOIL', 'MISC'].some(category => Number(form.querySelector(`#SETTING_MIN_${category}_PRICE`).value) > Number(form.querySelector(`#SETTING_MAX_${category}_PRICE`).value));
+                if (invalid) {
+                    message.textContent = t('Enter valid settings. Minimum prices must not exceed maximum prices.');
+                    return;
+                }
+                saveSettingsForm(form);
+                dialog.close();
+                for (const state of orderStates()) {
+                    state.priceRun?.controller.abort();
+                    state.rows.forEach(row => delete row.referencePrice);
+                    state.pricingNotice = '';
+                    renderOrders(state);
+                    checkListingPrices(state);
+                }
+            }, controls);
+            button(t('Close'), () => dialog.close(), controls);
+            dialog.addEventListener('close', () => dialog.remove(), { once: true });
+            settingsBar.append(dialog);
+            dialog.showModal();
+        }
+
+        function ensureMarketSettings() {
+            if (settingsBar?.isConnected) {
+                return;
+            }
+            const anchor = document.querySelector('main') || document.querySelector('#BG_bottom') || document.body;
+            settingsBar = element('div', null, 'see-modern-market');
+            settingsBar.id = 'see-market-settings';
+            const toolbar = element('div', null, 'see-toolbar');
+            settingsButton = button(t('SEE settings'), openMarketSettings, toolbar);
+            settingsButton.id = 'see_settings';
+            settingsBar.append(toolbar);
+            anchor.prepend(settingsBar);
         }
 
         function mount() {
+            ensureMarketSettings();
             const path = location.pathname.replace(/\/+$/, '');
             const kind = path.match(/^\/market\/(activelistings|buyorders|history)$/)?.[1];
             if (view?.path === path && view.host.isConnected) {
@@ -2703,7 +2893,11 @@
             }
             const host = element('section', null, 'see-modern-market');
             host.id = 'see-modern-market';
-            anchor.prepend(host);
+            if (settingsBar.parentElement === anchor) {
+                settingsBar.after(host);
+            } else {
+                anchor.prepend(host);
+            }
             const state = { path, host, item: { appid, name }, controller: new AbortController(), books: [], ownStates: [] };
             view = state;
             const receive = result => {
@@ -2796,6 +2990,11 @@
             .see-market-dialog { color:#e8edf2; background:#192a39; border:1px solid #526779; border-radius:6px; max-width:560px; padding:24px; }
             .see-market-dialog::backdrop { background:#000a; }
             .see-reprice-dialog { max-width:min(1100px, 90vw); max-height:85vh; }
+            .see-settings-dialog { max-width:min(720px, 90vw); max-height:85vh; overflow:auto; }
+            .see-settings-dialog #see_settings_modal input { display:inline-block; width:100px !important; margin-top:0; }
+            .see-settings-dialog #see_settings_modal input[type=checkbox] { width:16px !important; }
+            .see-settings-dialog fieldset { margin-top:24px; }
+            .see-settings-dialog fieldset label { display:block; margin:8px 0; }
             .see-market-dialog input { display:block; width:150px !important; margin-top:8px; }
             .see-history-search label { display:flex; flex-direction:column; gap:4px; }
             .see-history-search label:first-child { flex:1; min-width:220px; }
@@ -2817,6 +3016,7 @@
                 return;
             }
             cleanup();
+            settingsBar?.remove();
             observer.disconnect();
             clearInterval(timer);
             clearTimeout(scheduled);
@@ -3028,69 +3228,6 @@
         return `${profileUrl.replace(/\/$/, '')}/inventory/json/`;
     }
 
-    //#region Settings
-    const SETTING_MIN_NORMAL_PRICE = 'SETTING_MIN_NORMAL_PRICE';
-    const SETTING_MAX_NORMAL_PRICE = 'SETTING_MAX_NORMAL_PRICE';
-    const SETTING_MIN_FOIL_PRICE = 'SETTING_MIN_FOIL_PRICE';
-    const SETTING_MAX_FOIL_PRICE = 'SETTING_MAX_FOIL_PRICE';
-    const SETTING_MIN_MISC_PRICE = 'SETTING_MIN_MISC_PRICE';
-    const SETTING_MAX_MISC_PRICE = 'SETTING_MAX_MISC_PRICE';
-    const SETTING_PRICE_OFFSET = 'SETTING_PRICE_OFFSET';
-    const SETTING_PRICE_MIN_LIST_PRICE = 'SETTING_PRICE_MIN_LIST_PRICE';
-    const SETTING_PRICE_ALGORITHM = 'SETTING_PRICE_ALGORITHM';
-    const SETTING_PRICE_IGNORE_LOWEST_Q = 'SETTING_PRICE_IGNORE_LOWEST_Q';
-    const SETTING_PRICE_HISTORY_HOURS = 'SETTING_PRICE_HISTORY_HOURS';
-    const SETTING_MARKET_PRICE_COLORS = 'SETTING_MARKET_PRICE_COLORS';
-    const SETTING_INVENTORY_PRICE_LABELS = 'SETTING_INVENTORY_PRICE_LABELS';
-    const SETTING_TRADEOFFER_PRICE_LABELS = 'SETTING_TRADEOFFER_PRICE_LABELS';
-    const SETTING_QUICK_SELL_BUTTONS = 'SETTING_QUICK_SELL_BUTTONS';
-    const SETTING_LAST_CACHE = 'SETTING_LAST_CACHE';
-    const inventoryButtonSettings = [
-        ['SELL_ALL', '.sell_all', t('Sell all items')],
-        ['SELL_DUPLICATES', '.sell_all_duplicates', t('Sell all duplicate items')],
-        ['SELL_SELECTED', '.sell_selected', t('Sell selected items automatically')],
-        ['SELL_CARDS', '.sell_all_cards', t('Sell all cards')],
-        ['GEM_SELECTED', '.turn_into_gems', t('Turn selected items into gems')],
-        ['UNPACK_ALL', '.unpack_all_booster_packs', t('Unpack all booster packs')],
-        ['UNPACK_SELECTED', '.unpack_selected_booster_packs', t('Unpack selected booster packs')],
-        ['GEM_DUPLICATES', '.gem_all_duplicates', t('Turn all duplicate items into gems')],
-        ['SELL_CRATES', '.sell_all_crates', t('Sell all crates (TF2)')]
-    ].map(([name, selector, label]) => ({ key: `SETTING_SHOW_${name}`, selector, label }));
-
-    const settingDefaults = {
-        SETTING_MIN_NORMAL_PRICE: 0.05,
-        SETTING_MAX_NORMAL_PRICE: 2.50,
-        SETTING_MIN_FOIL_PRICE: 0.15,
-        SETTING_MAX_FOIL_PRICE: 10,
-        SETTING_MIN_MISC_PRICE: 0.05,
-        SETTING_MAX_MISC_PRICE: 10,
-        SETTING_PRICE_OFFSET: 0.00,
-        SETTING_PRICE_MIN_LIST_PRICE: 0.03,
-        SETTING_PRICE_ALGORITHM: 1,
-        SETTING_PRICE_IGNORE_LOWEST_Q: 1,
-        SETTING_PRICE_HISTORY_HOURS: 12,
-        SETTING_MARKET_PRICE_COLORS: 1,
-        SETTING_INVENTORY_PRICE_LABELS: 1,
-        SETTING_TRADEOFFER_PRICE_LABELS: 1,
-        SETTING_QUICK_SELL_BUTTONS: 1,
-        SETTING_LAST_CACHE: 0,
-        ...Object.fromEntries(inventoryButtonSettings.map(setting => [setting.key, 1]))
-    };
-
-    function getSettingWithDefault(name) {
-        return getLocalStorageItem(name) ?? (name in settingDefaults ? settingDefaults[name] : null);
-    }
-
-    function setSetting(name, value) {
-        setLocalStorageItem(name, value);
-    }
-
-    function applyInventoryButtonSettings() {
-        for (const setting of inventoryButtonSettings) {
-            $(`#inventory_sell_buttons ${setting.selector}`).attr('data-see-inventory-hidden', getSettingWithDefault(setting.key) == 1 ? null : '');
-        }
-    }
-    //#endregion
 
     //#region Storage
 
@@ -5587,8 +5724,9 @@
     //#endregion
 
     //#region Settings
-    function openSettings() {
-        const price_options = $(`<div id="see_settings_modal">
+    function createSettingsForm() {
+        const template = document.createElement('template');
+        template.innerHTML = `<div id="see_settings_modal">
             <div>
                 ${t('Calculate prices as the:')}&nbsp;
                 <select id="${SETTING_PRICE_ALGORITHM}">
@@ -5600,11 +5738,11 @@
             </div>
             <div style="margin-top:6px;">
                 ${t('Hours to use for the average history calculated price:')}&nbsp;
-                <input type="number" min="0" step="2" id="${SETTING_PRICE_HISTORY_HOURS}" value=${getSettingWithDefault(SETTING_PRICE_HISTORY_HOURS)}>
+                <input type="number" min="0" step="2" id="${SETTING_PRICE_HISTORY_HOURS}">
             </div>
             <div style="margin-top:6px;">
                 ${t('The value to add to the calculated price (minimum and maximum are respected):')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_PRICE_OFFSET}" value=${getSettingWithDefault(SETTING_PRICE_OFFSET)}>
+                <input type="number" step="0.01" id="${SETTING_PRICE_OFFSET}">
             </div>
             <div style="margin-top:6px">
                 ${t('Use the second lowest sell listing when the lowest sell listing has a low quantity:')}&nbsp;
@@ -5612,7 +5750,7 @@
             </div>
             <div style="margin-top:6px;">
                 ${t('Don\'t list market listings with prices of and below:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_PRICE_MIN_LIST_PRICE}" value=${getSettingWithDefault(SETTING_PRICE_MIN_LIST_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_PRICE_MIN_LIST_PRICE}">
             </div>
             <div style="margin-top:24px">
                 ${t('Show sell-listing price colors:')}&nbsp;
@@ -5632,57 +5770,68 @@
             </div>
             <div style="margin-top:24px;">
                 ${t('Minimum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MIN_NORMAL_PRICE}" value=${getSettingWithDefault(SETTING_MIN_NORMAL_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MIN_NORMAL_PRICE}">
                 &nbsp;${t('and maximum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MAX_NORMAL_PRICE}" value=${getSettingWithDefault(SETTING_MAX_NORMAL_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MAX_NORMAL_PRICE}">
                 &nbsp;${t('price for normal cards')}
             </div>
             <div style="margin-top:6px;">
                 ${t('Minimum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MIN_FOIL_PRICE}" value=${getSettingWithDefault(SETTING_MIN_FOIL_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MIN_FOIL_PRICE}">
                 &nbsp;${t('and maximum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MAX_FOIL_PRICE}" value=${getSettingWithDefault(SETTING_MAX_FOIL_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MAX_FOIL_PRICE}">
                 &nbsp;${t('price for foil cards')}
             </div>
             <div style="margin-top:6px;">
                 ${t('Minimum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MIN_MISC_PRICE}" value=${getSettingWithDefault(SETTING_MIN_MISC_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MIN_MISC_PRICE}">
                 &nbsp;${t('and maximum:')}&nbsp;
-                <input type="number" step="0.01" id="${SETTING_MAX_MISC_PRICE}" value=${getSettingWithDefault(SETTING_MAX_MISC_PRICE)}>
+                <input type="number" step="0.01" id="${SETTING_MAX_MISC_PRICE}">
                 &nbsp;${t('price for other items')}
             </div>
-        </div>`);
+        </div>`;
+        const form = template.content.firstElementChild;
 
-        const visibility = $(`<fieldset class="see-button-settings"><legend>${t('Inventory action buttons')}</legend><p>${t('Bulk sell is always available when items are selected.')}</p></fieldset>`);
+        const visibility = document.createElement('fieldset');
+        visibility.className = 'see-button-settings';
+        const legend = document.createElement('legend');
+        legend.textContent = t('Inventory action buttons');
+        const help = document.createElement('p');
+        help.textContent = t('Bulk sell is always available when items are selected.');
+        visibility.append(legend, help);
         for (const setting of inventoryButtonSettings) {
-            const label = $('<label></label>');
-            $('<input type="checkbox">').attr('id', setting.key).prop('checked', getSettingWithDefault(setting.key) == 1).appendTo(label);
-            label.append(document.createTextNode(` ${setting.label}`));
+            const label = document.createElement('label');
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.id = setting.key;
+            checkbox.checked = getSettingWithDefault(setting.key) == 1;
+            label.append(checkbox, document.createTextNode(` ${setting.label}`));
             visibility.append(label);
         }
-        price_options.append(visibility);
-
-        unsafeWindow.ShowConfirmDialog('Steam-Economy-Enhancer-Upgraded', price_options).done(() => {
-            for (const setting of inventoryButtonSettings) {
-                setSetting(setting.key, $(`#${setting.key}`, price_options).prop('checked') ? 1 : 0);
+        form.append(visibility);
+        for (const field of form.querySelectorAll('input[type=number]')) {
+            field.required = true;
+            if (field.id !== SETTING_PRICE_OFFSET) {
+                field.min = '0';
             }
-            applyInventoryButtonSettings();
-            setSetting(SETTING_MIN_NORMAL_PRICE, $(`#${SETTING_MIN_NORMAL_PRICE}`, price_options).val());
-            setSetting(SETTING_MAX_NORMAL_PRICE, $(`#${SETTING_MAX_NORMAL_PRICE}`, price_options).val());
-            setSetting(SETTING_MIN_FOIL_PRICE, $(`#${SETTING_MIN_FOIL_PRICE}`, price_options).val());
-            setSetting(SETTING_MAX_FOIL_PRICE, $(`#${SETTING_MAX_FOIL_PRICE}`, price_options).val());
-            setSetting(SETTING_MIN_MISC_PRICE, $(`#${SETTING_MIN_MISC_PRICE}`, price_options).val());
-            setSetting(SETTING_MAX_MISC_PRICE, $(`#${SETTING_MAX_MISC_PRICE}`, price_options).val());
-            setSetting(SETTING_PRICE_OFFSET, $(`#${SETTING_PRICE_OFFSET}`, price_options).val());
-            setSetting(SETTING_PRICE_MIN_LIST_PRICE, $(`#${SETTING_PRICE_MIN_LIST_PRICE}`, price_options).val())
-            setSetting(SETTING_PRICE_ALGORITHM, $(`#${SETTING_PRICE_ALGORITHM}`, price_options).val());
-            setSetting(SETTING_PRICE_IGNORE_LOWEST_Q, $(`#${SETTING_PRICE_IGNORE_LOWEST_Q}`, price_options).prop('checked') ? 1 : 0);
-            setSetting(SETTING_PRICE_HISTORY_HOURS, $(`#${SETTING_PRICE_HISTORY_HOURS}`, price_options).val());
-            setSetting(SETTING_MARKET_PRICE_COLORS, $(`#${SETTING_MARKET_PRICE_COLORS}`, price_options).prop('checked') ? 1 : 0);
-            setSetting(SETTING_INVENTORY_PRICE_LABELS, $(`#${SETTING_INVENTORY_PRICE_LABELS}`, price_options).prop('checked') ? 1 : 0);
-            setSetting(SETTING_TRADEOFFER_PRICE_LABELS, $(`#${SETTING_TRADEOFFER_PRICE_LABELS}`, price_options).prop('checked') ? 1 : 0);
-            setSetting(SETTING_QUICK_SELL_BUTTONS, $(`#${SETTING_QUICK_SELL_BUTTONS}`, price_options).prop('checked') ? 1 : 0);
+            field.value = getSettingWithDefault(field.id);
+        }
+        return form;
+    }
 
+    function saveSettingsForm(form) {
+        for (const field of form.querySelectorAll('input, select')) {
+            if (field.id in settingDefaults) {
+                setSetting(field.id, field.type === 'checkbox' ? Number(field.checked) : field.value);
+            }
+        }
+    }
+
+    function openSettings() {
+        const form = createSettingsForm();
+        unsafeWindow.ShowConfirmDialog('Steam-Economy-Enhancer-Upgraded', $(form)).done(() => {
+            saveSettingsForm(form);
+            applyInventoryButtonSettings();
             window.location.reload();
         });
     }

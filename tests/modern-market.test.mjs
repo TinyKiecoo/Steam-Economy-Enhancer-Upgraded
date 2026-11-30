@@ -88,8 +88,8 @@ function searchHistory(app, { name = '', from = '', to = '' } = {}) {
 
 const searchComplete = app => app.document.querySelector('[role=status]').textContent.startsWith('Search complete.');
 
-async function waitFor(check) {
-    for (let tries = 0; tries < 200; tries++) {
+async function waitFor(check, attempts = 200) {
+    for (let tries = 0; tries < attempts; tries++) {
         if (check()) {
             return;
         }
@@ -156,7 +156,7 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
     });
     const document = window.document;
     const click = text => {
-        const node = [...document.querySelectorAll('#see-modern-market button')].find(button => button.textContent === text);
+        const node = [...document.querySelectorAll('#see-modern-market button, #see-market-settings button')].find(button => button.textContent === text);
         assert.ok(node, `Missing button: ${text}`);
         node.click();
         return node;
@@ -758,7 +758,7 @@ test('sell prices use the upstream reference rather than typical prices; selecti
     const cells = app.rows().map(row => row.querySelector('[data-see-price-rating]'));
     assert.deepEqual(cells.map(cell => cell.dataset.seePriceRating), ['overpriced', 'fair', 'underpriced', 'overpriced']);
     assert.deepEqual(cells.slice(0, 3).map(cell => app.window.getComputedStyle(cell).backgroundColor), ['rgb(129, 48, 48)', 'rgb(73, 100, 36)', 'rgb(131, 116, 51)']);
-    assert.match(cells[0].title, /Reference price: HK\$3.00 · Overpriced/);
+    assert.match(cells[0].title, /Calculated price: HK\$3.00 · Overpriced/);
     assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 1);
     assert.equal(app.calls.filter(call => call.url.startsWith('/market/pricehistory/')).length, 1);
     app.search('4.00');
@@ -831,7 +831,7 @@ test('price checks publish each completed item, preserve selections and abort on
 });
 
 test('price selection and tooltips follow Steam language; buy orders never receive sell-price colors', async t => {
-    for (const [language, button, tooltip] of [['zh-CN', '选中高价物品', /参考价：.*价格偏高/], ['ru-RU', 'Выбрать завышенные', /Ориентир:.*Завышенная цена/]]) {
+    for (const [language, button, tooltip] of [['zh-CN', '选中高价物品', /计算价格：.*价格偏高/], ['ru-RU', 'Выбрать завышенные', /Расчётная цена:.*Завышенная цена/]]) {
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], pricingService(), language, { pricing: true });
         await waitFor(() => app.document.querySelector('[data-see-price-rating=overpriced]'));
         assert.match(app.rows()[0].querySelector('td[title]').title, tooltip);
@@ -845,6 +845,225 @@ test('price selection and tooltips follow Steam language; buy orders never recei
     assert.equal(disabled.document.querySelector('[data-see-price-rating]'), null);
     assert.equal(disabled.click('Select overpriced').disabled, true);
     assert.equal(disabled.calls.length, 0);
+});
+
+test('SEE settings work on all market pages without inventory or legacy modal globals', async t => {
+    for (const kind of ['', 'activelistings', 'buyorders', 'history', 'listings/753/753-Sack%20of%20Gems']) {
+        const app = boot(t, kind, [query(kind, [entry('1')])], kind === 'history' ? historyService([historyEvent('1', Date.now())]) : pricingService());
+        app.click('SEE settings');
+        const modal = app.document.querySelector('.see-settings-dialog');
+        assert.equal(modal.open, true);
+        assert.equal(modal.querySelector('#SETTING_MIN_NORMAL_PRICE').value, '0.05');
+        modal.querySelector('#SETTING_MIN_NORMAL_PRICE').value = '0.12';
+        modal.querySelector('#SETTING_MAX_NORMAL_PRICE').value = '0.89';
+        app.click('Save settings');
+        assert.equal(app.window.localStorage.getItem('SETTING_MIN_NORMAL_PRICE'), '0.12');
+        assert.equal(app.window.localStorage.getItem('SETTING_MAX_NORMAL_PRICE'), '0.89');
+        assert.equal(app.document.querySelector('.see-settings-dialog'), null);
+        app.window.dispatchEvent(new app.window.Event('popstate'));
+        assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
+        if (kind === 'activelistings') {
+            app.click('Show original Steam list');
+            app.click('SEE settings');
+            assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
+        }
+    }
+});
+
+test('market settings reject reversed bounds and recalculate colors immediately using cached data', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], pricingService(), 'en-US', { pricing: true });
+    await waitFor(() => pricingDone(app));
+    app.click('Select All');
+    const requests = app.calls.length;
+    app.click('SEE settings');
+    const modal = app.document.querySelector('.see-settings-dialog');
+    const min = modal.querySelector('#SETTING_MIN_MISC_PRICE');
+    const max = modal.querySelector('#SETTING_MAX_MISC_PRICE');
+    min.value = '6';
+    max.value = '5';
+    app.click('Save settings');
+    assert.equal(modal.open, true);
+    assert.match(modal.textContent, /Minimum prices must not exceed/);
+    assert.equal(app.window.localStorage.getItem('SETTING_MIN_MISC_PRICE'), null);
+    min.value = '4.5';
+    app.click('Save settings');
+    await waitFor(() => pricingDone(app));
+    assert.equal(app.calls.length, requests);
+    assert.match(app.rows()[0].querySelector('td[title]').title, /Calculated price: HK\$4.50 · Underpriced/);
+    assert.equal(app.rows()[0].querySelector('input').checked, true);
+});
+
+test('custom normal, foil and miscellaneous bounds constrain colors and submitted buyer-paid prices', async t => {
+    for (const boundary of ['MIN', 'MAX']) {
+        const rows = ['NORMAL', 'FOIL', 'MISC'].map((category, i) => {
+            const item = entry(String(i + 1), 400, { type: 'Other' });
+            if (category !== 'MISC') {
+                item.description.type = '集换式卡牌';
+                item.description.tags.push({ category: 'item_class', internal_name: 'item_class_2' });
+                if (category === 'FOIL') {
+                    item.description.tags.push({ category: 'cardborder', internal_name: 'cardborder_1' });
+                }
+            }
+            return item;
+        });
+        const settings = Object.fromEntries(['NORMAL', 'FOIL', 'MISC'].map((category, i) => [`SETTING_${boundary}_${category}_PRICE`, [1.23, 2.34, 3.45][i]]));
+        const history = [[new Date().toISOString(), boundary === 'MIN' ? 0.5 : 8, '1']];
+        const normal = pricingService({ book: bookData(boundary === 'MIN' ? 50 : 950), history });
+        const submitted = [];
+        const app = boot(t, 'activelistings', [query('activelistings', rows)], (url, options) => {
+            if (options.method === 'POST') {
+                submitted.push(JSON.parse(options.body).mp);
+                return response({ data: { eResult: 1, eUpdateResult: 1 } });
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true, settings });
+        await waitFor(() => pricingDone(app));
+        assert.deepEqual(app.rows().map(row => row.querySelector('td[title]').title.match(/HK\$[\d.]+/)[0]), ['HK$1.23', 'HK$2.34', 'HK$3.45']);
+        const requests = app.calls.length;
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('3 / 3 listings ready'));
+        assert.equal(app.calls.length, requests);
+        app.click('Apply price changes');
+        await waitFor(() => submitted.length === 3);
+        assert.deepEqual(submitted, [['1', 123, 2029], ['2', 234, 2029], ['3', 345, 2029]]);
+    }
+});
+
+test('fee and currency rounding stay inside configured bounds, or skip an impossible range', async t => {
+    for (const [minimum, maximum, expected] of [[2.85, 2.95, 'HK$2.90'], [2.91, 3.09, 'HK$3.00'], [2.91, 2.99, null]]) {
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400)])], repriceService(() => assert.fail('No writes expected'), {
+            wallet: { ...walletRules, wallet_market_minimum: '10', wallet_currency_increment: '10' },
+            fees: { steam_fee: { fee_rate: 0.05, fee_cap: '10' }, publisher_fee: { fee_rate: 0.1, fee_cap: '20' } },
+            ask: 299
+        }), 'en-US', { settings: { SETTING_MIN_NORMAL_PRICE: minimum, SETTING_MAX_NORMAL_PRICE: maximum } });
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('listings ready'));
+        const preview = app.document.querySelector('.see-reprice-dialog');
+        assert.equal(preview.querySelector('tbody tr').cells[3].textContent, expected || '—');
+        assert.equal([...preview.querySelectorAll('button')].find(button => button.textContent === 'Apply price changes').disabled, !expected);
+        if (!expected) {
+            assert.match(preview.textContent, /No valid price within configured limits; skipped/);
+        }
+    }
+});
+
+test('200 checked listings open a price preview without any repeated reads or expiry-driven rechecks', async t => {
+    const rows = Array.from({ length: 200 }, (_, i) => entry(String(i + 1), 400, { type: 'Other' }));
+    const app = boot(t, 'activelistings', [query('activelistings', rows)], pricingService(), 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
+    await waitFor(() => pricingDone(app), 1000);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 200);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/userbillinginfo')).length, 1);
+    assert.equal(app.calls.filter(call => call.url.includes('QueryFeeStructure')).length, 1);
+    const requests = app.calls.length;
+    const now = app.window.Date.now();
+    app.window.Date.now = () => now + 20 * 60 * 1000;
+    app.click('Select All');
+    app.click('Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('200 / 200 listings ready'));
+    assert.equal(app.calls.length, requests);
+    assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /Oldest price check:/);
+    let confirmed = false;
+    app.window.confirm = () => {
+        confirmed = true;
+        return false;
+    };
+    app.click('Apply price changes');
+    assert.equal(confirmed, true);
+    assert.equal(app.calls.length, requests);
+});
+
+test('Refresh prices explicitly replaces the shared snapshot, and reopening reuses it', async t => {
+    let ask = 250;
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => pricingService({ book: bookData(ask) })(url, options), 'en-US', { pricing: true });
+    await waitFor(() => pricingDone(app));
+    const requests = app.calls.length;
+    app.click('Select All');
+    app.click('Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+    assert.equal(app.calls.length, requests);
+    assert.equal(app.click('SEE settings').disabled, true);
+    ask = 280;
+    app.click('Refresh prices');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+    assert.equal(app.calls.length, requests + 3); // One wallet, fee structure, and order book read.
+    assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, 'HK$2.80');
+    app.click('Close');
+    await waitFor(() => pricingDone(app));
+    app.click('Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+    assert.equal(app.calls.length, requests + 3);
+});
+
+test('opening and cancelling a preview shares an in-flight read with the resumed price check', async t => {
+    const normal = pricingService();
+    let pending;
+    const rows = [entry('1', 400, { name: 'Same', type: 'Other' }), entry('2', 400, { name: 'Same', type: 'Other' })];
+    const app = boot(t, 'activelistings', [query('activelistings', rows)], (url, options) => {
+        if (url.pathname === '/market/orderbook') {
+            return new Promise(resolve => {
+                pending = resolve;
+            });
+        }
+        return normal(url, options);
+    }, 'en-US', { pricing: true });
+    await waitFor(() => pending);
+    app.click('Select All');
+    app.click('Reprice selected');
+    app.click('Close');
+    pending(response({ data: { success: true, data: bookData(250) } }));
+    await waitFor(() => pricingDone(app));
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 1);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/pricehistory/')).length, 1);
+    assert.equal(app.document.querySelector('.see-reprice-dialog'), null);
+    assert.ok(app.rows().every(row => row.querySelector('input').checked));
+});
+
+test('market settings labels are translated consistently', t => {
+    for (const [language, open, save] of [['schinese', 'SEE 设置', '保存设置'], ['russian', 'Настройки SEE', 'Сохранить настройки']]) {
+        const app = boot(t, '', [], undefined, 'en-US', { steamLanguage: language });
+        app.click(open);
+        const modal = app.document.querySelector('.see-settings-dialog');
+        assert.equal(modal.open, true);
+        assert.ok([...modal.querySelectorAll('button')].some(button => button.textContent === save));
+        assert.doesNotMatch(modal.textContent, /Calculate prices as the|Save settings|\{p\d+\}/);
+    }
+});
+
+test('failed wallet and fee reads are not repeated for every listing or preview', async t => {
+    for (const failing of ['wallet', 'fees']) {
+        const normal = pricingService();
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2'), entry('3')])], (url, options) => {
+            if (failing === 'wallet' && url.pathname === '/market/userbillinginfo') {
+                return response({});
+            }
+            if (failing === 'fees' && url.searchParams.get('q') === 'QueryFeeStructure') {
+                return response({ data: {} });
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true });
+        await waitFor(() => pricingDone(app));
+        const requests = app.calls.length;
+        assert.equal(requests, failing === 'wallet' ? 1 : 2);
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('Could not prepare'));
+        assert.equal(app.calls.length, requests);
+        assert.equal(app.click('Apply price changes').disabled, true);
+    }
+});
+
+test('settings remain usable after leaving an unfinished repricing preview through SPA navigation', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], pricingService());
+    app.click('Select All');
+    app.click('Reprice selected');
+    assert.equal(app.click('SEE settings').disabled, true);
+    app.window.history.pushState({}, '', '/market/');
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    const settings = app.click('SEE settings');
+    assert.equal(settings.disabled, false);
+    assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
 });
 
 test('refresh aborts old price checks and late responses cannot recolor replacement rows', async t => {
@@ -916,7 +1135,7 @@ function repriceService(mutate, { wallet = walletRules, fees = feeRules, ask = 3
 
 test('bulk repricing previews actual fees and submits only direct native price changes', async t => {
     const ids = [];
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123'), entry('2')])], repriceService(payload => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123', 329, { type: 'Other' }), entry('2', 329, { type: 'Other' })])], repriceService(payload => {
         ids.push(payload.mp[0]);
         assert.equal(payload.mp[1], 261);
         assert.equal(payload.mp[2], 2029);
@@ -943,7 +1162,7 @@ test('bulk repricing previews actual fees and submits only direct native price c
 
 test('bulk repricing respects currency increments and fee caps and stops after a failed mutation', async t => {
     const submitted = [];
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2'), entry('3')])], repriceService(payload => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 329, { type: 'Other' }), entry('2', 329, { type: 'Other' }), entry('3', 329, { type: 'Other' })])], repriceService(payload => {
         submitted.push(payload.mp);
         return response({ data: { eResult: 1, eUpdateResult: submitted.length === 1 ? 1 : 84 } });
     }, {
@@ -1121,7 +1340,7 @@ test('item personal orders can mount from rendered navigation and remain scoped 
 
 test('zero publisher fees use Steam defaults and cancelled previews never write prices', async t => {
     let writes = 0;
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], repriceService(() => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 329, { type: 'Other' })])], repriceService(() => {
         writes++;
         return response({ data: { eResult: 1, eUpdateResult: 1 } });
     }, { fees: { steam_fee: { fee_rate: 0.05 }, publisher_fee: {} } }));
@@ -1205,11 +1424,11 @@ test('localized history search supports validation, progress and results without
 
 test('localized repricing uses the same native mutation payload and localized currency amounts', async t => {
     for (const [language, labels] of [
-        ['schinese', { select: '全选', reprice: '重新上架选中物品', ready: '项挂单可提交', apply: '提交改价', updated: '已更新 1 项挂单', locale: 'zh-CN' }],
-        ['russian', { select: 'Выбрать всё', reprice: 'Изменить цены выбранных', ready: 'Готово лотов: 1 / 1', apply: 'Применить цены', updated: 'Обновлено лотов: 1', locale: 'ru-RU' }]
+        ['schinese', { select: '全选', reprice: '重新上架选中物品', ready: '项挂单可提交', apply: '提交改价', updated: '已更新 1 项挂单', locale: 'zh-CN', refresh: '刷新价格' }],
+        ['russian', { select: 'Выбрать всё', reprice: 'Изменить цены выбранных', ready: 'Готово лотов: 1 / 1', apply: 'Применить цены', updated: 'Обновлено лотов: 1', locale: 'ru-RU', refresh: 'Обновить цены' }]
     ]) {
         let writes = 0;
-        const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123')])], repriceService(payload => {
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123', 329, { type: 'Other' })])], repriceService(payload => {
             writes++;
             assert.deepEqual(payload.mp, ['9007199254740993123', 261, 2029]);
             return response({ data: { eResult: 1, eUpdateResult: 1 } });
@@ -1220,6 +1439,7 @@ test('localized repricing uses the same native mutation payload and localized cu
         app.click(labels.reprice);
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes(labels.ready));
         assert.doesNotMatch(app.document.querySelector('.see-reprice-dialog').textContent, /\{p\d+\}/);
+        assert.ok([...app.document.querySelectorAll('.see-reprice-dialog button')].some(button => button.textContent === labels.refresh));
         app.click(labels.apply);
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes(labels.updated));
         assert.equal(writes, 1);
