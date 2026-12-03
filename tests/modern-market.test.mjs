@@ -729,8 +729,10 @@ const bookData = (ask = 300, count = 20) => ({
 function pricingService({ history = [[new Date().toISOString(), 3, '1']], book = bookData(250), wallet = { ...walletRules, wallet_market_minimum: '1' }, fees = { steam_fee: {}, publisher_fee: {} } } = {}) {
     return (url, options) => {
         assert.notEqual(options?.method, 'POST', 'Price checking and selection must never modify listings');
-        if (url.pathname === '/market/userbillinginfo') {
-            return response({ wallet_info: wallet });
+        if (url.pathname === '/market/actions' && url.searchParams.get('q') === 'QueryUserBillingInfo') {
+            assert.equal(options.headers['x-valve-request-type'], 'queryAction');
+            assert.deepEqual(JSON.parse(url.searchParams.get('qp')), []);
+            return response({ data: { success: true, wallet_info: wallet } });
         }
         if (url.pathname === '/market/orderbook') {
             return response({ data: { success: true, data: book } });
@@ -744,6 +746,23 @@ function pricingService({ history = [[new Date().toISOString(), 3, '1']], book =
 }
 
 const pricingDone = app => /complete|could not|stopped/i.test(app.document.querySelector('.see-price-status')?.textContent || '');
+
+test('price checks use the current billing action after Steam removed the legacy wallet endpoint', async t => {
+    const normal = pricingService();
+    const entries = [400, 300, 200].map((price, i) => entry(String(i + 1), price, { name: 'Same Item', type: 'Other' }));
+    const app = boot(t, 'activelistings', [query('activelistings', entries)], (url, options) => {
+        if (url.pathname.replace(/\/$/, '') === '/market/userbillinginfo') {
+            return response({}, 404);
+        }
+        return normal(url, options);
+    }, 'en-US', { pricing: true });
+    await waitFor(() => pricingDone(app));
+    assert.deepEqual(app.rows().map(row => row.querySelector('[data-see-price-rating]').dataset.seePriceRating), ['overpriced', 'fair', 'underpriced']);
+    app.click('Select overpriced');
+    assert.deepEqual(app.rows().filter(row => row.querySelector('input').checked).map(row => row.dataset.id), ['1']);
+    assert.equal(app.calls.filter(call => call.url.includes('QueryUserBillingInfo')).length, 1);
+    assert.equal(app.calls.some(call => call.url.startsWith('/market/userbillinginfo')), false);
+});
 
 test('sell prices use the upstream reference rather than typical prices; selection is filtered and additive', async t => {
     const entries = [400, 300, 200, 450].map((price, i) => entry(String(i + 1), price, { name: 'Same Item', type: 'Other', typical: 999 }));
@@ -985,7 +1004,7 @@ test('200 checked listings open a price preview without any repeated reads or ex
     const app = boot(t, 'activelistings', [query('activelistings', rows)], pricingService(), 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
     await waitFor(() => pricingDone(app), 1000);
     assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 200);
-    assert.equal(app.calls.filter(call => call.url.startsWith('/market/userbillinginfo')).length, 1);
+    assert.equal(app.calls.filter(call => call.url.includes('QueryUserBillingInfo')).length, 1);
     assert.equal(app.calls.filter(call => call.url.includes('QueryFeeStructure')).length, 1);
     const requests = app.calls.length;
     const now = app.window.Date.now();
@@ -1066,7 +1085,7 @@ test('failed wallet and fee reads are not repeated for every listing or preview'
     for (const failing of ['wallet', 'fees']) {
         const normal = pricingService();
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2'), entry('3')])], (url, options) => {
-            if (failing === 'wallet' && url.pathname === '/market/userbillinginfo') {
+            if (failing === 'wallet' && url.searchParams.get('q') === 'QueryUserBillingInfo') {
                 return response({});
             }
             if (failing === 'fees' && url.searchParams.get('q') === 'QueryFeeStructure') {
@@ -1152,8 +1171,10 @@ function repriceService(mutate, { wallet = walletRules, fees = feeRules, ask = 3
             assert.equal(payload.m, 'UpdateSellListingPrice');
             return mutate(payload);
         }
-        if (url.pathname === '/market/userbillinginfo') {
-            return response({ wallet_info: wallet });
+        if (url.pathname === '/market/actions' && url.searchParams.get('q') === 'QueryUserBillingInfo') {
+            assert.equal(options.headers['x-valve-request-type'], 'queryAction');
+            assert.deepEqual(JSON.parse(url.searchParams.get('qp')), []);
+            return response({ data: { success: true, wallet_info: wallet } });
         }
         if (url.pathname === '/market/orderbook') {
             return response({ data: { success: true, data: bookData(ask) } });

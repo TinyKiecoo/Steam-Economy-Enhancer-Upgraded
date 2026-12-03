@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.5
+// @version            7.8.6
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -1690,7 +1690,9 @@
         }
 
         async function loadPricingWallet(state, signal) {
-            const wallet = (await jsonRequest('/market/userbillinginfo', state, { signal })).wallet_info;
+            const params = new URLSearchParams({ q: 'QueryUserBillingInfo', qp: '[]' });
+            const billing = (await jsonRequest(`/market/actions?${params}`, state, { headers: { 'x-valve-request-type': 'queryAction' }, signal })).data;
+            const wallet = billing?.success ? billing.wallet_info : null;
             if (!wallet || !Number.isSafeInteger(Number(wallet.wallet_market_minimum)) || Number(wallet.wallet_market_minimum) < 1 || !Number.isSafeInteger(Number(wallet.wallet_currency_increment)) || Number(wallet.wallet_currency_increment) < 1) {
                 throw new Error(t('Steam wallet rounding rules are unavailable.'));
             }
