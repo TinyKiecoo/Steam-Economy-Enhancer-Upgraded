@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.6
+// @version            7.8.7
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -611,10 +611,6 @@
                 'Steam 未返回有效市场记录，请确认已登录。',
                 'Steam не вернул корректную историю рынка. Проверьте, выполнен ли вход.'
             ],
-            'Steam returned an empty page. Please try again later.': [
-                'Steam 返回了空白页面，请稍后重试。',
-                'Steam вернул пустую страницу. Повторите попытку позже.'
-            ],
             'No market history.': [
                 '暂无市场记录。',
                 'История рынка пуста.'
@@ -691,9 +687,33 @@
                 '正在加载第 {p0} 页：已获取 {p1} 条记录…',
                 'Загрузка страницы {p0}: записей получено {p1}…'
             ],
-            '{p0}–{p1} / {p2} records. Dates are shown as returned by Steam and may omit the year.': [
-                '第 {p0}–{p1} 条，共 {p2} 条记录。日期按 Steam 返回的数据展示，可能不包含年份。',
-                'Записи {p0}–{p1} из {p2}. Даты показаны в том виде, в котором их вернул Steam; год может отсутствовать.'
+            '{p0}–{p1} / {p2} records.': [
+                '第 {p0}–{p1} 条，共 {p2} 条记录。',
+                'Записи {p0}–{p1} из {p2}.'
+            ],
+            '{p0}–{p1} records. More history is available; Steam does not provide a total.': [
+                '第 {p0}–{p1} 条记录。后面还有记录，Steam 未提供总数。',
+                'Записи {p0}–{p1}. Есть более ранние записи; Steam не сообщает общее количество.'
+            ],
+            'Page {p0} · total pages unknown': [
+                '第 {p0} 页 · 总页数未知',
+                'Страница {p0} · общее число страниц неизвестно'
+            ],
+            '{p0} records / {p1} pages': [
+                '{p0} 条记录 / {p1} 页',
+                'Записей: {p0} / страниц: {p1}'
+            ],
+            '{p0} matches / {p1} pages': [
+                '{p0} 条匹配记录 / {p1} 页',
+                'Совпадений: {p0} / страниц: {p1}'
+            ],
+            'No records at this page. Try an earlier page.': [
+                '此页没有记录，请尝试更早的页码。',
+                'На этой странице нет записей. Попробуйте меньший номер страницы.'
+            ],
+            'Searching… {p0} records checked · {p1} matches.': [
+                '正在搜索… 已检查 {p0} 条记录 · 匹配 {p1} 条。',
+                'Поиск… Проверено записей: {p0} · найдено: {p1}.'
             ],
             'Loading failed. Please try again.': [
                 '加载失败，请重试。',
@@ -1222,7 +1242,7 @@
                 const row = modernRow(e, kind);
                 return [row.id, row];
             }));
-            const selector = kind === 'history' ? '.market_listing_row' : kind === 'buyorders' ? '[id^="mybuyorder_"].market_listing_row' : '[id^="mylisting_"].market_listing_row';
+            const selector = kind === 'buyorders' ? '[id^="mybuyorder_"].market_listing_row' : '[id^="mylisting_"].market_listing_row';
             return Array.from(parsed.querySelectorAll(selector), node => {
                 const name = node.querySelector('.market_listing_item_name');
                 const link = node.querySelector('.market_listing_item_name_link');
@@ -1243,8 +1263,6 @@
                     image: itemImage(description, node.querySelector('.market_listing_item_img')?.getAttribute('src')),
                     date: legacyDate(dates[0]?.textContent || ''),
                     dateText: dates[0]?.textContent.trim() || '—',
-                    actedText: dates[1]?.textContent.trim() || '—',
-                    action: node.querySelector('.market_listing_gainorloss')?.textContent.includes('+') ? t('Purchased') : t('Sold'),
                     quantity: Number(node.querySelector('.market_listing_buyorder_qty')?.textContent.trim() || description.amount || 1),
                     price: numberFromPrice(priceText),
                     priceText: priceText.split('(')[0].trim(),
@@ -2227,7 +2245,16 @@
         function historyUI(state) {
             state.page = 1;
             state.pageSize = 500;
-            state.total = 0;
+            state.total = null;
+            state.historyPages = new Map();
+            const initial = seed.queries.find(query => query.queryKey[0] === 'history')?.state.data;
+            initial?.pages?.forEach((batch, index) => {
+                const start = initial.pageParams?.[index]?.start;
+                if (Number.isSafeInteger(start) && start >= 0 && start % 25 === 0 && batch.eresult === 1 && Array.isArray(batch.events) && typeof batch.more === 'boolean' && (!batch.more || batch.events.length > 0 && batch.events.length % 25 === 0)) {
+                    cacheHistoryBatch(state, start, batch.events, batch.more);
+                }
+            });
+            state.historyRequested = state.historyPages.size > 0;
             historySearchUI(state);
             state.pager = element('form', null, 'see-toolbar see-history-pagination');
             state.host.append(state.pager);
@@ -2288,17 +2315,46 @@
             });
         }
 
-        async function legacyHistoryBatch(state, start, count, signal) {
-            const data = await jsonRequest(`/market/myhistory/render/?query=&start=${start}&count=${count}`, state, { signal });
-            if (!data.success || !Number.isFinite(Number(data.total_count)) || Number(data.start) !== start) {
+        function cacheHistoryBatch(state, start, events, more) {
+            if (!more && (events.length || start === 0)) {
+                state.total = start + events.length;
+            }
+            for (let offset = 0; offset < events.length || offset === 0; offset += 25) {
+                const slice = events.slice(offset, offset + 25);
+                state.historyPages.set((start + offset) / 25, { events: slice, signature: JSON.stringify(slice), more: offset + 25 < events.length || more });
+            }
+            // Keep browsing and date probes reusable without retaining an entire account history.
+            while (state.historyPages.size > 80) {
+                state.historyPages.delete(state.historyPages.keys().next().value);
+            }
+        }
+
+        async function historyBatch(state, run, page) {
+            state.controller.signal.throwIfAborted();
+            run.controller.signal.throwIfAborted();
+            if (state.historyPages.has(page)) {
+                return state.historyPages.get(page);
+            }
+            if (state.total != null && page * 25 >= state.total) {
+                return { events: [], more: false };
+            }
+            await paceHistorySearch(state, run);
+            const start = page * 25;
+            const data = await queryAction('QueryMyHistory', [start, start === 0 ? 50 : 25], state, run.controller.signal);
+            state.controller.signal.throwIfAborted();
+            run.controller.signal.throwIfAborted();
+            const events = data.rgEvents;
+            if (!Array.isArray(events) || typeof data.bMore !== 'boolean' || events.length > (start === 0 ? 50 : 25) || data.bMore && (!events.length || events.length % 25 !== 0)) {
                 throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
             }
-            const rows = parseLegacy(data, 'history');
-            const total = Number(data.total_count);
-            if (!rows.length && start < total) {
-                throw new Error(t('Steam returned an empty page. Please try again later.'));
+            if (events.length === 25) {
+                const signature = JSON.stringify(events);
+                if ([...state.historyPages].some(([knownPage, batch]) => knownPage !== page && batch.signature === signature)) {
+                    throw new Error(t('Steam returned a duplicate or empty page. Please refresh and try again.'));
+                }
             }
-            return { rows, total };
+            cacheHistoryBatch(state, start, events, data.bMore);
+            return state.historyPages.get(page);
         }
 
         function historyEventRow(event) {
@@ -2323,6 +2379,10 @@
         }
 
         function historyRows(state, rows) {
+            if (rows.length && rows.length === state.historyRenderedRows?.length && rows.every((row, index) => row === state.historyRenderedRows[index])) {
+                return;
+            }
+            state.historyRenderedRows = [...rows];
             state.body.replaceChildren();
             rows.forEach(row => {
                 const tr = element('tr');
@@ -2344,39 +2404,46 @@
             renderPager(state);
         }
 
-        async function paceHistorySearch(run) {
-            if (run.requests++ > 0) {
+        async function paceHistorySearch(state, run) {
+            if (state.historyRequested) {
                 await pause(1000, run.controller.signal);
             }
             run.controller.signal.throwIfAborted();
+            state.historyRequested = true;
         }
 
         async function historySearchPage(state, run, page) {
-            if (!run.pages.has(page)) {
-                await paceHistorySearch(run);
-                // Steam requires exactly 50 at offset 0, and 25 for subsequent requests.
-                const start = page * 25;
-                const data = await queryAction('QueryMyHistory', [start, start === 0 ? 50 : 25], state, run.controller.signal);
-                const events = data.rgEvents;
-                if (!Array.isArray(events) || !events.length || events.some(event => !Number.isFinite(Number(event.time_event)) || Number(event.time_event) <= 0)) {
-                    throw new Error(t('Steam did not return complete transaction dates. The date search cannot continue.'));
-                }
-                for (let i = 0; i < events.length; i += 25) {
-                    run.pages.set(page + i / 25, events.slice(i, i + 25));
-                }
+            const batch = await historyBatch(state, run, page);
+            if (batch.events.some(event => !Number.isFinite(Number(event.time_event)) || Number(event.time_event) <= 0)) {
+                throw new Error(t('Steam did not return complete transaction dates. The date search cannot continue.'));
             }
-            return run.pages.get(page);
+            return batch;
         }
 
-        async function historyDateBound(state, run, totalPages, before, useOldest) {
+        async function historyDateBound(state, run, before, useOldest) {
+            const isBefore = async page => {
+                const { events } = await historySearchPage(state, run, page);
+                return !events.length || Number((useOldest ? events.at(-1) : events[0]).time_event) < before;
+            };
             let low = 0;
-            let high = totalPages;
+            let high = state.total == null ? 1 : Math.ceil(state.total / 25);
+            if (state.total == null) {
+                if (await isBefore(0)) {
+                    return 0;
+                }
+                low = 1;
+                while (!await isBefore(high)) {
+                    low = high + 1;
+                    high *= 2;
+                    if (!Number.isSafeInteger(high * 25)) {
+                        throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
+                    }
+                }
+            }
             while (low < high) {
                 run.controller.signal.throwIfAborted();
                 const middle = Math.floor((low + high) / 2);
-                const events = await historySearchPage(state, run, middle);
-                const time = Number((useOldest ? events.at(-1) : events[0]).time_event);
-                if (time < before) {
+                if (await isBefore(middle)) {
                     high = middle;
                 } else {
                     low = middle + 1;
@@ -2407,56 +2474,45 @@
             if (state.searchResults == null) {
                 state.historyBrowseStart = (state.page - 1) * state.pageSize;
             }
-            const run = { controller: new AbortController(), pages: new Map(), requests: 0, scanned: 0, target: 0 };
+            const run = { controller: new AbortController(), scanned: 0, target: null };
             state.historySearchRun = run;
             state.searchResults = [];
             state.page = 1;
             showHistoryResults(state);
             state.status.textContent = t('Starting search…');
             try {
-                await paceHistorySearch(run);
-                const { total } = await legacyHistoryBatch(state, 0, 1, run.controller.signal);
                 const matchesName = row => row.name.normalize('NFKC').toLocaleLowerCase(locale).includes(name);
                 const update = () => {
                     if (state.controller.signal.aborted || run.controller.signal.aborted) {
                         return;
                     }
                     showHistoryResults(state);
-                    state.status.textContent = t('Searching… {p0} / {p1} records checked · {p2} matches.', { p0: run.scanned.toLocaleString(locale), p1: run.target.toLocaleString(locale), p2: state.searchResults.length.toLocaleString(locale) });
+                    state.status.textContent = run.target == null
+                        ? t('Searching… {p0} records checked · {p1} matches.', { p0: run.scanned.toLocaleString(locale), p1: state.searchResults.length.toLocaleString(locale) })
+                        : t('Searching… {p0} / {p1} records checked · {p2} matches.', { p0: run.scanned.toLocaleString(locale), p1: run.target.toLocaleString(locale), p2: state.searchResults.length.toLocaleString(locale) });
                 };
-                if (since == null && until == null) {
-                    run.target = total;
-                    let offset = 0;
-                    while (offset < total) {
-                        await paceHistorySearch(run);
-                        const batch = await legacyHistoryBatch(state, offset, Math.min(500, total - offset), run.controller.signal);
-                        run.controller.signal.throwIfAborted();
-                        state.searchResults.push(...batch.rows.filter(matchesName));
-                        offset += batch.rows.length;
-                        run.scanned += batch.rows.length;
-                        update();
-                    }
-                } else if (total) {
+                if (since != null || until != null) {
                     state.status.textContent = t('Locating records in the selected date range…');
-                    const totalPages = Math.ceil(total / 25);
-                    const first = until == null ? 0 : await historyDateBound(state, run, totalPages, until, true);
-                    const last = since == null ? totalPages : await historyDateBound(state, run, totalPages, since, false);
-                    run.target = Math.max(0, Math.min(total, last * 25) - first * 25);
-                    for (let page = first; page < last; page++) {
-                        const events = await historySearchPage(state, run, page);
-                        run.controller.signal.throwIfAborted();
-                        for (const event of events) {
-                            const time = Number(event.time_event);
-                            if ((since == null || time >= since) && (until == null || time < until)) {
-                                const row = historyEventRow(event);
-                                if (matchesName(row)) {
-                                    state.searchResults.push(row);
-                                }
+                }
+                const first = until == null ? 0 : await historyDateBound(state, run, until, true);
+                const last = since == null ? null : await historyDateBound(state, run, since, false);
+                run.target = last == null ? state.total == null ? null : Math.max(0, state.total - first * 25) : Math.max(0, last - first) * 25;
+                for (let page = first; last == null || page < last; page++) {
+                    const batch = since == null && until == null ? await historyBatch(state, run, page) : await historySearchPage(state, run, page);
+                    run.controller.signal.throwIfAborted();
+                    for (const event of batch.events) {
+                        const time = Number(event.time_event);
+                        if ((since == null || time >= since) && (until == null || time < until)) {
+                            const row = historyEventRow(event);
+                            if (matchesName(row)) {
+                                state.searchResults.push(row);
                             }
                         }
-                        run.scanned += events.length;
-                        run.pages.delete(page);
-                        update();
+                    }
+                    run.scanned += batch.events.length;
+                    update();
+                    if (!batch.more) {
+                        break;
                     }
                 }
                 state.status.textContent = t('Search complete. Checked {p0} records; found {p1} matches.', { p0: run.scanned.toLocaleString(locale), p1: state.searchResults.length.toLocaleString(locale) });
@@ -2479,7 +2535,7 @@
         function renderPager(state) {
             const searching = state.searchResults != null;
             const total = searching ? state.searchResults.length : state.total;
-            const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+            const totalPages = total == null ? null : Math.max(1, Math.ceil(total / state.pageSize));
             state.pager.replaceChildren();
             const navigate = (label, page, disabled) => {
                 const node = button(label, () => {
@@ -2496,18 +2552,20 @@
                 }
             };
             navigate(t('Previous'), state.page - 1, state.page <= 1);
-            const numbers = [...new Set([1, ...Array.from({ length: 5 }, (_, i) => state.page + i - 2), totalPages])].filter(p => p > 0 && p <= totalPages).sort((a, b) => a - b);
+            const numbers = [...new Set([1, ...Array.from({ length: 5 }, (_, i) => state.page + i - 2), totalPages])].filter(p => p > 0 && (totalPages == null || p <= totalPages)).sort((a, b) => a - b);
             numbers.forEach((page, i) => {
                 if (i && page - numbers[i - 1] > 1) {
                     state.pager.append(element('span', '…'));
                 }
                 navigate(String(page), page, page === state.page);
             });
-            navigate(t('Next'), state.page + 1, state.page >= totalPages);
+            navigate(t('Next'), state.page + 1, totalPages != null && state.page >= totalPages);
             const jump = element('input');
             jump.type = 'number';
             jump.min = '1';
-            jump.max = String(totalPages);
+            if (totalPages != null) {
+                jump.max = String(totalPages);
+            }
             jump.step = '1';
             jump.value = String(state.page);
             jump.disabled = state.loading;
@@ -2520,7 +2578,7 @@
             state.pager.onsubmit = event => {
                 event.preventDefault();
                 const page = Number(jump.value);
-                if (Number.isInteger(page) && page >= 1 && page <= totalPages) {
+                if (Number.isSafeInteger(page) && Number.isSafeInteger(page * state.pageSize) && page >= 1 && (totalPages == null || page <= totalPages)) {
                     if (searching) {
                         state.page = page;
                         showHistoryResults(state);
@@ -2549,7 +2607,7 @@
                     loadHistory(state, Math.floor(firstRecord / requestedSize) + 1, requestedSize);
                 }
             });
-            state.pager.append(size, element('span', `${total.toLocaleString(locale)} ${searching ? 'matches' : total === 1 ? 'record' : 'records'} / ${totalPages.toLocaleString(locale)} ${totalPages === 1 ? 'page' : 'pages'}`));
+            state.pager.append(size, element('span', total == null ? t('Page {p0} · total pages unknown', { p0: state.page }) : t(searching ? '{p0} matches / {p1} pages' : '{p0} records / {p1} pages', { p0: total.toLocaleString(locale), p1: totalPages.toLocaleString(locale) })));
             syncHistorySearch(state);
         }
 
@@ -2563,31 +2621,32 @@
             renderPager(state);
             const start = (page - 1) * pageSize;
             try {
-                let rows = [];
-                let total;
+                const rows = [];
+                const run = { controller: state.controller };
+                let more;
                 do {
                     const offset = start + rows.length;
-                    const batch = await legacyHistoryBatch(state, offset, pageSize - rows.length);
-                    total = batch.total;
-                    rows = rows.concat(batch.rows);
-                    state.status.textContent = t('Loading page {p0}: {p1} records…', { p0: page, p1: rows.length });
-                    if (rows.length < pageSize && start + rows.length < total) {
-                        // If Steam clamps a request to 25/100, fill this display page without skipping records.
-                        await pause(1000);
+                    const batch = await historyBatch(state, run, offset / 25);
+                    rows.push(...batch.events.map(historyEventRow));
+                    more = batch.more;
+                    if (!state.historyHasPage) {
+                        historyRows(state, rows);
                     }
-                } while (rows.length < pageSize && start + rows.length < total);
+                    state.status.textContent = t('Loading page {p0}: {p1} records…', { p0: page, p1: rows.length });
+                } while (rows.length < pageSize && more);
                 if (state.controller.signal.aborted) {
                     return;
                 }
-                state.total = total;
-                if (total && start >= total) {
-                    state.loading = false;
-                    return loadHistory(state, Math.ceil(total / pageSize), pageSize);
+                if (start && !rows.length) {
+                    throw new Error(t('No records at this page. Try an earlier page.'));
                 }
                 state.page = page;
                 state.pageSize = pageSize;
+                state.historyHasPage = true;
                 historyRows(state, rows);
-                state.status.textContent = t('{p0}–{p1} / {p2} records. Dates are shown as returned by Steam and may omit the year.', { p0: total ? start + 1 : 0, p1: start + rows.length, p2: total.toLocaleString(locale) });
+                state.status.textContent = state.total == null
+                    ? t('{p0}–{p1} records. More history is available; Steam does not provide a total.', { p0: start + 1, p1: start + rows.length })
+                    : t('{p0}–{p1} / {p2} records.', { p0: rows.length ? start + 1 : 0, p1: start + rows.length, p2: state.total.toLocaleString(locale) });
             } catch (error) {
                 showError(state, error, () => loadHistory(state, page, pageSize));
             } finally {
