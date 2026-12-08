@@ -156,7 +156,7 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
     }
     window.jQuery = { noConflict() {} };
     window.async = {};
-    window.AbortSignal = AbortSignal;
+    window.AbortSignal = config.abortSignal || AbortSignal;
     window.AbortController = AbortController;
     window.confirm = () => true;
     window.document.cookie = 'sessionid=test-session';
@@ -192,6 +192,28 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
     return { window, document, calls, click, search, rows: () => [...document.querySelectorAll('tbody tr[data-id]')] };
 }
 
+function nativeModifyButton(app, id, pager = null) {
+    const button = app.document.createElement('button');
+    button.title = 'Изменить'; // Native labels can differ from the script's language.
+    button.textContent = 'Native edit';
+    button.__reactFiber$fixture = {
+        memoizedProps: { title: button.title },
+        return: { memoizedProps: { activeListing: { listing: { listingid: id } } }, return: pager ? { memoizedProps: pager, return: null } : null }
+    };
+    const opened = [];
+    button.addEventListener('click', () => {
+        opened.push(id);
+        const dialog = app.document.createElement('dialog');
+        dialog.setAttribute('role', 'dialog');
+        dialog.className = 'native-modify-dialog';
+        dialog.dataset.listingid = id;
+        dialog.open = true;
+        button.parentElement.append(dialog);
+    });
+    (app.document.querySelector('#native') || app.document.body).append(button);
+    return { button, opened };
+}
+
 test('SSR pages initialize without legacy Steam globals; compact rows retain all columns and actions', t => {
     const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123')])]);
     assert.equal(app.rows().length, 1);
@@ -199,8 +221,10 @@ test('SSR pages initialize without legacy Steam globals; compact rows retain all
     assert.equal(app.document.querySelectorAll('thead th').length, 6);
     assert.equal(app.rows()[0].dataset.id, '9007199254740993123');
     assert.ok(app.document.querySelector('#native').hasAttribute('data-see-native-market'));
+    const native = nativeModifyButton(app, '9007199254740993123');
     app.click('Modify');
-    assert.ok(app.document.querySelector('dialog').open);
+    assert.deepEqual(native.opened, ['9007199254740993123']);
+    assert.equal(app.document.querySelector('#see-modern-market dialog'), null);
 });
 
 test('current paginated SSR and rgItems/cTotal load complete sell listings and buy orders', async t => {
@@ -311,8 +335,6 @@ test('unsupported Steam languages fall back to English', async t => {
         const app = boot(t, kind, [query(kind, [entry('1')])], historyService([historyEvent('1', Date.now())]), 'de-DE');
         if (kind === 'history') {
             await waitFor(() => app.document.querySelector('tbody a'));
-        } else if (kind === 'activelistings') {
-            app.click('Modify');
         }
         const host = app.document.querySelector('#see-modern-market');
         assert.doesNotMatch(host.textContent, /\p{Script=Han}|\p{Script=Cyrillic}/u);
@@ -445,18 +467,17 @@ test('compatibility refresh uses current prices instead of stale SSR prices', as
     app.click('Refresh');
     await waitFor(() => app.rows()[0]?.querySelectorAll('td')[3].textContent.includes('4.29'));
     assert.equal(app.rows()[0].querySelectorAll('td')[4].textContent, 'HK$3.50');
-    app.click('Modify');
-    assert.equal(app.document.querySelector('dialog input').value, '3.73');
 });
 
-test('missing wallet metadata cannot cause a compatibility price change in the wrong currency', async t => {
+test('Modify delegates to Steam even when script wallet metadata is missing', async t => {
     const app = boot(t, 'activelistings', [], url => url.pathname === '/market/actions'
         ? response({}, 429)
         : response({ success: true, total_count: 1, results_html: legacyRow('1', 'Item', { price: 'HK$ 3.29 (HK$ 2.87)' }) }));
     await waitFor(() => app.rows().length === 1);
+    const native = nativeModifyButton(app, '1');
     app.click('Modify');
-    assert.equal(app.document.querySelector('dialog'), null);
-    assert.match(app.document.querySelector('[role=status]').textContent, /Cannot determine the listing currency/);
+    assert.equal(app.document.querySelector('#see-modern-market dialog'), null);
+    assert.deepEqual(native.opened, ['1']);
     assert.equal(app.calls.filter(call => call.options.method === 'POST').length, 0);
 });
 
@@ -521,19 +542,77 @@ test('successful batch removal deletes only confirmed successes and updates zero
     assert.ok(app.document.querySelector('input[type=checkbox]').disabled);
 });
 
-test('modify submits seller price and currency to the native action and reports mobile confirmation', async t => {
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123')])], (url, options) => {
-        assert.equal(url.pathname, '/market/actions');
-        assert.deepEqual(JSON.parse(options.body), { m: 'UpdateSellListingPrice', mp: ['9007199254740993123', 300, 2029] });
-        return response({ data: { eResult: 1, eUpdateResult: 1, bRequiresConfirmation: true } });
+test('Modify opens the matching Steam listing by exact ID, even for identically named items', t => {
+    const ids = ['9007199254740993123', '9007199254740993124'];
+    const app = boot(t, 'activelistings', [query('activelistings', ids.map(id => entry(id, 329, { name: 'Same item' })))]);
+    const first = nativeModifyButton(app, ids[0]);
+    const second = nativeModifyButton(app, ids[1]);
+    app.rows()[1].querySelector('button').click();
+    assert.deepEqual(first.opened, []);
+    assert.deepEqual(second.opened, [ids[1]]);
+    assert.equal(app.document.querySelector('[role=dialog]').dataset.listingid, ids[1]);
+    assert.equal(app.document.querySelector('.see-market-dialog'), null);
+    assert.equal(app.window.getComputedStyle(app.document.querySelector('#native')).display, 'contents');
+    app.document.querySelector('.native-modify-dialog').remove();
+    assert.equal(app.window.getComputedStyle(app.document.querySelector('#native')).display, 'none');
+    assert.equal(app.calls.length, 0);
+});
+
+test('Modify uses the native pager before opening an off-page listing after filtering and sorting', async t => {
+    const entries = Array.from({ length: 55 }, (_, i) => entry(String(i + 1)));
+    const app = boot(t, 'activelistings', [query('activelistings', entries)]);
+    const pages = [];
+    let target;
+    const initial = nativeModifyButton(app, '1', {
+        query: { data: { rgItems: entries.slice(0, 50) } }, cPerPage: 50,
+        onChangePage: page => {
+            pages.push(page);
+            initial.button.remove();
+            app.window.setTimeout(() => {
+                target = nativeModifyButton(app, '55');
+            }, 20);
+        }
     });
+    app.click('Name');
+    app.search('Item 55');
     app.click('Modify');
-    app.document.querySelector('dialog input').value = '3.00';
-    app.click('Save price');
-    await waitFor(() => app.document.querySelector('dialog').textContent.includes('Submitted'));
-    assert.ok(app.document.querySelector('dialog button').disabled);
-    app.click('Close');
-    assert.equal(app.document.querySelector('dialog'), null);
+    await waitFor(() => app.document.querySelector('.native-modify-dialog'));
+    assert.deepEqual(pages, [1]);
+    assert.deepEqual(initial.opened, []);
+    assert.deepEqual(target.opened, ['55']);
+    assert.equal(app.document.querySelector('.see-market-dialog'), null);
+    assert.equal(app.calls.length, 0);
+});
+
+test('Modify waits for native hydration and cancels safely on navigation', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')]), query('buyorders', [])]);
+    app.click('Modify');
+    let native;
+    app.window.setTimeout(() => {
+        native = nativeModifyButton(app, '1');
+    }, 20);
+    await waitFor(() => app.document.querySelector('.native-modify-dialog'));
+    assert.deepEqual(native.opened, ['1']);
+    app.document.querySelector('.native-modify-dialog').remove();
+    native.button.remove();
+    app.click('Modify');
+    app.window.history.pushState({}, '', '/market/buyorders');
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    const late = nativeModifyButton(app, '1');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.deepEqual(late.opened, []);
+    assert.equal(app.document.querySelector('.native-modify-dialog'), null);
+});
+
+test('missing native controls report a recoverable error without a script-drawn dialog', async t => {
+    const abortSignal = { any: signals => AbortSignal.any(signals), timeout: ms => AbortSignal.timeout(ms === 15000 ? 20 : ms) };
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { abortSignal });
+    app.click('Modify');
+    await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('could not be opened'));
+    assert.equal(app.document.querySelector('dialog, [role=dialog]'), null);
+    assert.equal(app.document.querySelector('tbody button').disabled, false);
+    app.click('Modify');
+    assert.equal(app.document.querySelector('tbody button').disabled, true);
 });
 
 test('history defaults to 500, supports numbered pages, jumps and a partial final page', async t => {
@@ -1362,6 +1441,10 @@ test('item-detail own sell listings receive colors and price selection without c
     assert.equal(app.rows()[0].querySelector('[data-see-price-rating]').dataset.seePriceRating, 'overpriced');
     app.click('Select overpriced');
     assert.equal(app.rows()[0].querySelector('input').checked, true);
+    const native = nativeModifyButton(app, '1');
+    app.click('Modify');
+    assert.deepEqual(native.opened, ['1']);
+    assert.equal(app.document.querySelector('.see-market-dialog'), null);
     for (const table of app.document.querySelectorAll('.native-orders')) {
         assert.equal(table.querySelector('[data-see-price-rating]'), null);
         assert.equal(table.className, 'native-orders');
