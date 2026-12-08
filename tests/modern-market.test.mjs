@@ -37,6 +37,31 @@ function query(kind, entries, more = false) {
     };
 }
 
+function pagedQuery(kind, entries, total = entries.length, page = 0) {
+    return {
+        queryKey: [kind === 'activelistings' ? 'listings' : kind, kind === 'buyorders' ? { bCountOnly: false } : kind === 'history' ? null : { category: 'active', bGetAllData: true }, page, 50],
+        state: { data: { eResult: 1, rgItems: entries, cTotal: total } }
+    };
+}
+
+function pagedService(kind, entries) {
+    return (url, options) => {
+        assert.equal(url.pathname, '/market/actions');
+        assert.equal(url.searchParams.get('q'), { activelistings: 'QueryMyListings', buyorders: 'QueryMyBuyOrders', history: 'QueryMyHistory' }[kind]);
+        assert.equal(options.headers['x-valve-request-type'], 'queryAction');
+        assert.notEqual(options.method, 'POST');
+        const [start, count, filter] = JSON.parse(url.searchParams.get('qp'));
+        assert.equal(count, 50);
+        assert.equal(start % 50, 0);
+        if (kind === 'buyorders') {
+            assert.equal(filter, true);
+        } else if (kind === 'activelistings') {
+            assert.deepEqual(filter, { bGetAllData: true, category: 'active' });
+        }
+        return response({ data: { eResult: 1, rgItems: entries.slice(start, start + count), cTotal: entries.length } });
+    };
+}
+
 function legacyRow(id, name = `Item ${id}`, options = {}) {
     const prefix = options.history ? 'history_row' : options.buy ? 'mybuyorder' : 'mylisting';
     return `<div class="market_listing_row" id="${prefix}_${id}">
@@ -176,6 +201,71 @@ test('SSR pages initialize without legacy Steam globals; compact rows retain all
     assert.ok(app.document.querySelector('#native').hasAttribute('data-see-native-market'));
     app.click('Modify');
     assert.ok(app.document.querySelector('dialog').open);
+});
+
+test('current paginated SSR and rgItems/cTotal load complete sell listings and buy orders', async t => {
+    for (const kind of ['activelistings', 'buyorders']) {
+        const entries = Array.from({ length: 120 }, (_, i) => entry(String(i + 1)));
+        const seed = pagedQuery(kind, entries.slice(0, 50), entries.length);
+        const countOnly = structuredClone(seed);
+        if (kind === 'buyorders') {
+            countOnly.queryKey[1].bCountOnly = true;
+        } else {
+            countOnly.queryKey[1].bGetAllData = false;
+        }
+        countOnly.state.data.rgItems = [];
+        const app = boot(t, kind, [countOnly, seed], pagedService(kind, entries));
+        await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+        assert.equal(app.rows().length, 120);
+        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[50, 50], [100, 50]]);
+        app.click('Select All');
+        assert.equal(app.document.querySelectorAll('tbody input:checked').length, 120);
+    }
+});
+
+test('current history SSR and API provide total counts and aligned pages for browsing and date search', async t => {
+    const base = new Date('2026-12-08T12:00:00').getTime();
+    const events = Array.from({ length: 1500 }, (_, i) => historyEvent(i, base - i * 3600000));
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 50), events.length)], pagedService('history', events));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 500);
+    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '3');
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,500 records \/ 3 pages/);
+    app.click('2');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 500');
+    await searchHistory(app, { from: '2026-11-10', to: '2026-11-10' });
+    await waitFor(() => searchComplete(app));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 24);
+    for (const row of app.document.querySelectorAll('tbody tr')) {
+        assert.match(row.children[2].textContent, /11\/10\/2026/);
+    }
+});
+
+test('current endpoints load all three tables without SSR snapshots', async t => {
+    for (const kind of ['activelistings', 'buyorders', 'history']) {
+        const entries = Array.from({ length: 120 }, (_, i) => kind === 'history' ? historyEvent(i, Date.now() - i * 1000) : entry(String(i + 1)));
+        const app = boot(t, kind, [], pagedService(kind, entries));
+        await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+        assert.equal(app.document.querySelectorAll('tbody a').length, 120);
+        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[0, 50], [50, 50], [100, 50]]);
+    }
+});
+
+test('nonzero SSR pages cannot skip earlier orders and can seed history at their actual offset', async t => {
+    const entries = Array.from({ length: 120 }, (_, i) => entry(String(i + 1)));
+    const app = boot(t, 'buyorders', [pagedQuery('buyorders', entries.slice(50, 100), 120, 1)], pagedService('buyorders', entries));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(app.rows().length, 120);
+    assert.equal(new Set(app.rows().map(row => row.dataset.id)).size, 120);
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))[0]), [0, 100]);
+
+    const events = Array.from({ length: 120 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    const history = boot(t, 'history', [pagedQuery('history', events.slice(50, 100), 120, 1)], pagedService('history', events));
+    await waitFor(() => !history.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(history.document.querySelectorAll('tbody a').length, 120);
+    assert.equal(history.document.querySelector('tbody a').textContent, 'History item 0');
+    assert.deepEqual(history.calls.map(call => JSON.parse(new URL(call.url, history.window.location.origin).searchParams.get('qp'))[0]), [0, 100]);
 });
 
 test('sell listings and buy orders retain small lazy-loaded Steam thumbnails', t => {
