@@ -959,17 +959,71 @@ test('listing-only and buy-order algorithms skip unused price history requests',
     }
 });
 
-test('unavailable history and rate limits remain unchecked and cannot select unknown prices', async t => {
+test('finished checks distinguish failed and unsupported prices from blue pending work', async t => {
+    const unsupported = entry('3', 300, { name: 'Unique item', type: 'Other' });
+    unsupported.description.commodity = false;
+    const normal = pricingService();
+    let finish;
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 300, { name: 'Checked', type: 'Other' }), entry('2', 300, { name: 'Unavailable', type: 'Other' }), unsupported])], (url, options) => {
+        if (url.pathname === '/market/orderbook' && JSON.parse(url.searchParams.get('qp'))[1] === '123-Unavailable') {
+            return new Promise(resolve => {
+                finish = resolve;
+            });
+        }
+        return normal(url, options);
+    }, 'en-US', { pricing: true });
+    await waitFor(() => finish);
+    const cells = () => app.rows().map(row => row.querySelector('[data-see-price-rating]'));
+    assert.equal(cells()[0].dataset.seePriceRating, 'fair');
+    assert.equal(cells()[1].dataset.seePriceRating, 'unchecked');
+    finish(response({ data: { success: false } }));
+    await waitFor(() => pricingDone(app));
+    assert.deepEqual(cells().map(cell => cell.dataset.seePriceRating), ['fair', 'unavailable', 'unsupported']);
+    assert.equal(app.window.getComputedStyle(cells()[1]).backgroundColor, 'rgb(73, 81, 90)');
+    assert.equal(app.window.getComputedStyle(cells()[2]).backgroundColor, 'rgb(73, 81, 90)');
+    assert.match(cells()[1].title, /Price unavailable: Steam did not return a complete order book/);
+    assert.match(cells()[2].title, /This item has no order book/);
+    assert.equal(app.click('Select overpriced').disabled, true);
+});
+
+test('failed checks can recover on the same rows after switching to an available pricing algorithm', async t => {
+    const normal = pricingService();
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => url.pathname === '/market/pricehistory/' ? response({ success: false }) : normal(url, options), 'en-US', { pricing: true });
+    await waitFor(() => pricingDone(app));
+    assert.equal(app.rows()[0].querySelector('[data-see-price-rating]').dataset.seePriceRating, 'unavailable');
+    assert.equal(app.click('Select overpriced').disabled, true);
+    const requests = app.calls.length;
+    app.click('SEE settings');
+    app.document.querySelector('#SETTING_PRICE_ALGORITHM').value = '2';
+    app.click('Save settings');
+    await waitFor(() => app.document.querySelector('[data-see-price-rating=overpriced]'));
+    assert.equal(app.calls.length, requests);
+    assert.match(app.rows()[0].querySelector('[data-see-price-rating]').title, /Calculated price: HK\$2.50/);
+    app.click('Select overpriced');
+    assert.equal(app.rows()[0].querySelector('input').checked, true);
+});
+
+test('unavailable price explanations follow the Steam language', async t => {
+    for (const [language, expected] of [['en-US', /Price unavailable: Steam price history is unavailable/], ['zh-CN', /无法判定价格：无法获取 Steam 成交价格历史/], ['ru-RU', /Цена недоступна: История цен Steam недоступна/]]) {
+        const normal = pricingService();
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], (url, options) => url.pathname === '/market/pricehistory/' ? response({ success: false }) : normal(url, options), language, { pricing: true });
+        await waitFor(() => app.document.querySelector('[data-see-price-rating=unavailable]'));
+        assert.match(app.rows()[0].querySelector('[data-see-price-rating]').title, expected);
+    }
+});
+
+test('unavailable history and rate limits finish gray and cannot select unknown prices', async t => {
     for (const status of [200, 429]) {
         const normal = pricingService();
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2')])], (url, options) => url.pathname === '/market/pricehistory/' ? response({ success: false }, status) : normal(url, options), 'en-US', { pricing: true });
         await waitFor(() => pricingDone(app));
-        assert.ok(app.rows().every(row => row.querySelector('[data-see-price-rating]').dataset.seePriceRating === 'unchecked'));
+        assert.ok(app.rows().every(row => row.querySelector('[data-see-price-rating]').dataset.seePriceRating === 'unavailable'));
         assert.equal(app.click('Select overpriced').disabled, true);
         assert.equal(app.document.querySelectorAll('tbody input:checked').length, 0);
         assert.equal(app.calls.filter(call => call.url.startsWith('/market/pricehistory/')).length, status === 429 ? 1 : 2);
         if (status === 429) {
             assert.match(app.document.querySelector('.see-price-status').textContent, /429.*Refresh to retry/);
+            assert.match(app.rows()[1].querySelector('[data-see-price-rating]').title, /Not checked because the price check stopped.*429/);
         }
     }
 });
@@ -1244,6 +1298,7 @@ test('failed wallet and fee reads are not repeated for every listing or preview'
             return normal(url, options);
         }, 'en-US', { pricing: true });
         await waitFor(() => pricingDone(app));
+        assert.equal(app.document.querySelectorAll('[data-see-price-rating=unavailable]').length, 3);
         const requests = app.calls.length;
         assert.equal(requests, failing === 'wallet' ? 1 : 2);
         app.click('Select All');
@@ -1489,6 +1544,7 @@ test('price checks and repricing skip non-commodity listings without any extra r
             return normal(url, options);
         }, 'en-US', { pricing: true });
         await waitFor(() => mixed ? pricingDone(app) : app.document.querySelector('.see-price-status').textContent === 'This item has no order book.');
+        assert.equal(app.rows()[0].querySelector('[data-see-price-rating]').dataset.seePriceRating, 'unsupported');
         assert.match(app.rows()[0].querySelector('td[title]').title, /This item has no order book/);
         const requests = app.calls.length;
         assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, mixed ? 1 : 0);

@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.8
+// @version            7.8.9
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -165,6 +165,10 @@
             Underpriced: ['价格偏低', 'Заниженная цена'],
             'Fair price': ['价格适中', 'Справедливая цена'],
             'Price not checked': ['价格尚未检查', 'Цена не проверена'],
+            'Price unavailable: {p0}': ['无法判定价格：{p0}', 'Цена недоступна: {p0}'],
+            'Not checked because the price check stopped: {p0}': ['因价格检查停止而未检查：{p0}', 'Не проверено: проверка цен остановлена ({p0}).'],
+            'Item identity or currency is missing.': ['缺少物品标识或货币信息。', 'Отсутствует идентификатор предмета или валюта.'],
+            'Skipped {p0} items without an order book.': ['已跳过 {p0} 件没有订单簿的物品。', 'Пропущено предметов без книги заявок: {p0}.'],
             'This item has no order book.': ['此物品没有买卖订单簿。', 'Для этого предмета нет книги заявок.'],
             'No order book; skipped': ['无买卖订单簿；已跳过', 'Нет книги заявок; пропущено'],
             'Calculated price: {p0} · {p1}': ['计算价格：{p0} · {p1}', 'Расчётная цена: {p0} · {p1}'],
@@ -1571,7 +1575,7 @@
                 tr.append(element('td', state.kind === 'buyorders' ? row.quantity : row.dateText));
                 const price = element('td', row.priceText);
                 if (state.kind !== 'buyorders' && priceColorsEnabled()) {
-                    renderPriceRating(row, price);
+                    renderPriceRating(row, price, state);
                     state.priceCells.set(row, price);
                 }
                 if (row.sellerText) {
@@ -1637,7 +1641,7 @@
             state.refresh.disabled = state.loading || state.busy;
             if (state.reprice) {
                 state.reprice.disabled = state.loading || state.busy || !state.selected.size;
-                state.selectOverpriced.disabled = state.busy || !rows.some(row => priceRating(row) === 'overpriced');
+                state.selectOverpriced.disabled = state.busy || !rows.some(row => priceRating(row, state) === 'overpriced');
                 state.pricingStatus.textContent = state.pricingNotice || '';
             }
             state.count.textContent = t('Showing {p0} / {p1} items · {p2} selected', { p0: rows.length, p1: state.rows.length, p2: state.selected.size });
@@ -1735,7 +1739,13 @@
             return { wallet, fees, book: result.value, checkedAt: result.checkedAt };
         }
 
-        function priceRating(row) {
+        function priceRating(row, state) {
+            if (!hasOrderBook(row, state)) {
+                return 'unsupported';
+            }
+            if (row.priceCheckError) {
+                return 'unavailable';
+            }
             return row.referencePrice == null ? 'unchecked' : row.price > row.referencePrice ? 'overpriced' : row.price < row.referencePrice ? 'underpriced' : 'fair';
         }
 
@@ -1743,11 +1753,13 @@
             return { overpriced: t('Overpriced'), underpriced: t('Underpriced'), fair: t('Fair price'), unchecked: t('Price not checked') }[priceRating(row)];
         }
 
-        function renderPriceRating(row, cell) {
-            cell.dataset.seePriceRating = priceRating(row);
-            cell.title = !hasOrderBook(row) ? t('This item has no order book.') : row.referencePrice == null
-                ? t('Price not checked')
-                : t('Calculated price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
+        function renderPriceRating(row, cell, state) {
+            const rating = priceRating(row, state);
+            cell.dataset.seePriceRating = rating;
+            cell.title = rating === 'unsupported' ? t('This item has no order book.')
+                : row.priceCheckError ? t('Price unavailable: {p0}', { p0: row.priceCheckError })
+                    : row.referencePrice == null ? t('Price not checked')
+                        : t('Calculated price: {p0} · {p1}', { p0: money(row.referencePrice, row.currency), p1: priceRatingLabel(row) });
         }
 
         async function loadPricingWallet(state, signal) {
@@ -1778,15 +1790,22 @@
             const signal = AbortSignal.any([state.controller.signal, run.controller.signal]);
             const groups = new Map();
             const dirty = new Set();
+            const checked = new Set();
             let completed = 0;
             let failed = 0;
+            let skipped = 0;
+            const unavailable = (row, message) => {
+                delete row.referencePrice;
+                row.priceCheckError = message;
+                dirty.add(row);
+            };
             const publish = () => {
                 if (!signal.aborted && state.priceRun === run && !state.busy) {
                     // Keep checkbox focus and scroll position while background checks finish.
                     for (const row of dirty) {
                         const cell = state.priceCells.get(row);
                         if (cell) {
-                            renderPriceRating(row, cell);
+                            renderPriceRating(row, cell, state);
                         }
                     }
                     dirty.clear();
@@ -1795,11 +1814,15 @@
             };
             try {
                 for (const row of state.rows) {
+                    delete row.priceCheckError;
+                    dirty.add(row);
                     if (!hasOrderBook(row, state)) {
+                        skipped++;
                         continue;
                     }
                     const { appid, name, currency, key } = priceIdentity(row);
                     if (!appid || !name || !currency) {
+                        unavailable(row, t('Item identity or currency is missing.'));
                         failed++;
                         continue;
                     }
@@ -1854,10 +1877,15 @@
                                 return;
                             }
                             row.referencePrice = listingQuote(seller, fees, wallet).price;
+                            checked.add(row);
                             dirty.add(row);
                         }
                     } catch (error) {
-                        if (signal.aborted || [401, 403, 429].includes(error.status)) {
+                        if (signal.aborted) {
+                            throw error;
+                        }
+                        group.rows.forEach(row => unavailable(row, error.message));
+                        if ([401, 403, 429].includes(error.status)) {
                             throw error;
                         }
                         failed += group.rows.length;
@@ -1866,8 +1894,13 @@
                     publish();
                 }
                 state.pricingNotice = failed ? t('Some prices could not be checked.') : t('Price check complete. Red: overpriced; yellow: underpriced; green: fair.');
+                if (skipped) {
+                    state.pricingNotice += ` ${t('Skipped {p0} items without an order book.', { p0: skipped })}`;
+                }
             } catch (error) {
                 if (!signal.aborted) {
+                    state.rows.filter(row => hasOrderBook(row, state) && !checked.has(row) && !row.priceCheckError)
+                        .forEach(row => unavailable(row, t('Not checked because the price check stopped: {p0}', { p0: error.message })));
                     state.pricingNotice = t('Price check stopped: {p0} Refresh to retry.', { p0: error.message });
                 }
             } finally {
@@ -2220,7 +2253,7 @@
                 state.reprice = button(t('Reprice selected'), () => repriceOrders(state), toolbar);
                 state.reprice.title = t('Reprice selected listings to the current lowest sell price');
                 state.selectOverpriced = button(t('Select overpriced'), () => {
-                    matches(state).filter(row => priceRating(row) === 'overpriced').forEach(row => state.selected.add(row.id));
+                    matches(state).filter(row => priceRating(row, state) === 'overpriced').forEach(row => state.selected.add(row.id));
                     renderOrders(state);
                 }, toolbar);
                 state.pricingStatus = element('p', '', 'see-status see-price-status');
@@ -3267,6 +3300,7 @@
             .see-table [data-see-price-rating=underpriced] { background:#837433; }
             .see-table [data-see-price-rating=fair] { background:#496424; }
             .see-table [data-see-price-rating=unchecked] { background:#26566c; }
+            .see-table [data-see-price-rating=unavailable], .see-table [data-see-price-rating=unsupported] { background:#49515a; }
             .see-modern-market [aria-current=page] { background:#42738c; opacity:1 !important; }
             .see-status { color:#a9bac9; margin:8px 0; }
             .see-status button { margin-left:8px; }
