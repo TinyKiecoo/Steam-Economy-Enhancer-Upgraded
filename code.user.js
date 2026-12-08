@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.7
+// @version            7.8.8
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -1195,10 +1195,50 @@
         }
 
         function seedRows(kind) {
-            return seed.queries.filter(q => kind === 'buyorders'
-                ? q.queryKey[0] === 'buy_orders' && q.queryKey[1] === true
-                : q.queryKey[0] === 'listings' && q.queryKey[1]?.category === 'active' && q.queryKey[1]?.bGetAllData)
-                .flatMap(q => q.state.data?.pages || []);
+            const pages = [];
+            for (const query of seed.queries) {
+                const key = query.queryKey;
+                const matches = kind === 'buyorders'
+                    ? key[0] === 'buy_orders' && key[1] === true || key[0] === 'buyorders' && key[1]?.bCountOnly === false
+                    : kind === 'history' ? key[0] === 'history'
+                        : key[0] === 'listings' && key[1]?.category === 'active' && key[1]?.bGetAllData === true;
+                if (!matches) {
+                    continue;
+                }
+                const data = query.state.data;
+                try {
+                    if (Array.isArray(data?.pages)) {
+                        let offset = 0;
+                        data.pages.forEach((batch, index) => {
+                            const start = data.pageParams?.[index]?.start ?? offset;
+                            const page = marketPage(batch, start, kind === 'buyorders' ? 'buy_orders' : kind === 'history' ? 'events' : 'listings', 'more');
+                            pages.push(page);
+                            offset = start + page.items.length;
+                        });
+                    } else if (Number.isSafeInteger(key[2]) && key[2] >= 0 && Number.isSafeInteger(key[3]) && key[3] > 0) {
+                        pages.push(marketPage(data, key[2] * key[3], kind === 'history' ? 'rgEvents' : kind === 'buyorders' ? 'rgBuyOrders' : 'rgListings'));
+                    }
+                } catch {
+                    // Ignore an unusable SSR snapshot and request the current page from Steam.
+                }
+            }
+            return pages.sort((a, b) => a.start - b.start || Number(b.paged) - Number(a.paged))
+                .filter((page, index, all) => index === 0 || page.start !== all[index - 1].start);
+        }
+
+        function marketPage(data, start, field, moreField = 'bMore') {
+            const paged = data != null && typeof data === 'object' && ('rgItems' in data || 'cTotal' in data);
+            const items = paged ? data.rgItems : data?.[field];
+            const total = paged ? Number(data.cTotal) : null;
+            const more = paged ? start + (items?.length || 0) < total : data?.[moreField];
+            if (!Number.isSafeInteger(start) || start < 0 || !Array.isArray(items) || typeof more !== 'boolean'
+                || paged && (data.eResult !== 1 || data.cTotal == null || data.cTotal === '' || !Number.isSafeInteger(total) || total < 0 || items.length > 0 && start + items.length > total)
+                || more && !items.length) {
+                throw new Error(t(field === 'events' || field === 'rgEvents'
+                    ? 'Steam did not return valid market history. Please check that you are signed in.'
+                    : 'Steam did not return valid listings. Please check that you are signed in.'));
+            }
+            return { items, start, more, total, paged };
         }
 
         function modernRow(entry, kind) {
@@ -1238,7 +1278,7 @@
             for (const match of (data.hovers || '').matchAll(hoverPattern)) {
                 descriptions.set(match[1], data.assets?.[match[2]]?.[match[3]]?.[match[4]] || {});
             }
-            const enriched = new Map(seedRows(kind).flatMap(p => p[kind === 'buyorders' ? 'buy_orders' : 'listings'] || []).map(e => {
+            const enriched = new Map(seedRows(kind).flatMap(page => page.items).map(e => {
                 const row = modernRow(e, kind);
                 return [row.id, row];
             }));
@@ -1362,7 +1402,7 @@
             state.status.textContent = t('Loading items…');
             try {
                 const pages = fresh ? [] : seedRows(state.kind);
-                const rows = new Map(pages.flatMap(p => p[state.kind === 'buyorders' ? 'buy_orders' : 'listings'] || []).map(e => {
+                const rows = new Map(pages.flatMap(page => page.items).map(e => {
                     const row = modernRow(e, state.kind);
                     return [row.id, row];
                 }));
@@ -1373,31 +1413,34 @@
                     }
                 };
                 publish();
-                let more = !pages.length || pages.at(-1).more;
-                let offset = rows.size;
+                let more = true;
+                let offset = 0;
+                let paged = pages.some(page => page.paged);
                 try {
                     while (more) {
                         const buy = state.kind === 'buyorders';
-                        // Steam accepts 50 initially, but only 25 on subsequent pages.
-                        const count = offset === 0 ? 50 : 25;
-                        const data = await queryAction(buy ? 'QueryMyBuyOrders' : 'QueryMyListings', [offset, count, buy ? true : { bGetAllData: true, category: 'active' }], state);
+                        const cached = pages.find(page => page.start === offset);
+                        // The current paginated API requires aligned pages of at least 50.
+                        const count = paged || offset === 0 ? 50 : 25;
+                        const batch = cached || marketPage(await queryAction(buy ? 'QueryMyBuyOrders' : 'QueryMyListings', [offset, count, buy ? true : { bGetAllData: true, category: 'active' }], state), offset, buy ? 'rgBuyOrders' : 'rgListings');
                         if (state.controller.signal.aborted) {
                             return;
                         }
-                        const entries = data[buy ? 'rgBuyOrders' : 'rgListings'] || [];
+                        const entries = batch.items;
+                        paged ||= batch.paged;
                         const previousSize = rows.size;
                         entries.forEach(entry => {
                             const row = modernRow(entry, state.kind);
                             rows.set(row.id, row);
                         });
-                        more = data.bMore;
-                        if (more && (!entries.length || rows.size === previousSize)) {
+                        more = batch.more;
+                        if (!cached && more && rows.size === previousSize) {
                             throw new Error(t('Steam returned a duplicate or empty page. Please refresh and try again.'));
                         }
                         offset += entries.length;
                         publish();
-                        if (more) {
-                            await pause(1000);
+                        if (more && !cached) {
+                            await pause(1000, state.controller.signal);
                         }
                     }
                 } catch (error) {
@@ -2247,11 +2290,14 @@
             state.pageSize = 500;
             state.total = null;
             state.historyPages = new Map();
-            const initial = seed.queries.find(query => query.queryKey[0] === 'history')?.state.data;
-            initial?.pages?.forEach((batch, index) => {
-                const start = initial.pageParams?.[index]?.start;
-                if (Number.isSafeInteger(start) && start >= 0 && start % 25 === 0 && batch.eresult === 1 && Array.isArray(batch.events) && typeof batch.more === 'boolean' && (!batch.more || batch.events.length > 0 && batch.events.length % 25 === 0)) {
-                    cacheHistoryBatch(state, start, batch.events, batch.more);
+            state.historyPaged = false;
+            seedRows('history').forEach(batch => {
+                if (batch.start % 25 === 0 && (!batch.more || batch.items.length % 25 === 0)) {
+                    state.historyPaged ||= batch.paged;
+                    if (batch.total != null) {
+                        state.total = batch.total;
+                    }
+                    cacheHistoryBatch(state, batch.start, batch.items, batch.more);
                 }
             });
             state.historyRequested = state.historyPages.size > 0;
@@ -2339,21 +2385,27 @@
                 return { events: [], more: false };
             }
             await paceHistorySearch(state, run);
-            const start = page * 25;
-            const data = await queryAction('QueryMyHistory', [start, start === 0 ? 50 : 25], state, run.controller.signal);
+            const start = state.historyPaged ? Math.floor(page / 2) * 50 : page * 25;
+            const count = state.historyPaged || start === 0 ? 50 : 25;
+            const data = await queryAction('QueryMyHistory', [start, count], state, run.controller.signal);
             state.controller.signal.throwIfAborted();
             run.controller.signal.throwIfAborted();
-            const events = data.rgEvents;
-            if (!Array.isArray(events) || typeof data.bMore !== 'boolean' || events.length > (start === 0 ? 50 : 25) || data.bMore && (!events.length || events.length % 25 !== 0)) {
+            const batch = marketPage(data, start, 'rgEvents');
+            const events = batch.items;
+            if (events.length > count || batch.more && events.length % 25 !== 0) {
                 throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
             }
-            if (events.length === 25) {
-                const signature = JSON.stringify(events);
-                if ([...state.historyPages].some(([knownPage, batch]) => knownPage !== page && batch.signature === signature)) {
+            for (let offset = 0; offset < events.length; offset += 25) {
+                const signature = JSON.stringify(events.slice(offset, offset + 25));
+                if ([...state.historyPages].some(([knownPage, cached]) => knownPage !== (start + offset) / 25 && cached.signature === signature)) {
                     throw new Error(t('Steam returned a duplicate or empty page. Please refresh and try again.'));
                 }
             }
-            cacheHistoryBatch(state, start, events, data.bMore);
+            state.historyPaged ||= batch.paged;
+            if (batch.total != null) {
+                state.total = batch.total;
+            }
+            cacheHistoryBatch(state, start, events, batch.more);
             return state.historyPages.get(page);
         }
 
