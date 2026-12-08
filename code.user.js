@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.9
+// @version            7.8.10
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -443,53 +443,13 @@
                 '无法生成价格预览：{p0}',
                 'Не удалось подготовить цены: {p0}'
             ],
-            'Cannot determine the listing currency. Please refresh the page or modify it in the original Steam list.': [
-                '无法确定挂单币种，请刷新页面或在 Steam 原始列表中修改。',
-                'Не удалось определить валюту лота. Обновите страницу или измените цену в исходном списке Steam.'
+            'Opening Steam’s Modify window…': [
+                '正在打开 Steam 原生修改窗口…',
+                'Открывается окно изменения Steam…'
             ],
-            'Modify listing': [
-                '修改挂单',
-                'Изменить лот'
-            ],
-            'Asking price: {p0} · Typical price: {p1}': [
-                '卖价：{p0} · 通常价格：{p1}',
-                'Цена продажи: {p0} · Обычная цена: {p1}'
-            ],
-            'You receive per item (after fees):': [
-                '每件物品的税后收入：',
-                'Вы получите за предмет (после комиссий):'
-            ],
-            'Lowering the price may require confirmation in the Steam mobile app or by email.': [
-                '降低价格可能需要在 Steam 手机应用或邮件中确认。',
-                'Снижение цены может потребовать подтверждения в приложении Steam или по почте.'
-            ],
-            'Save price': [
-                '保存价格',
-                'Сохранить цену'
-            ],
-            'Enter a price greater than zero with at most two decimal places.': [
-                '请输入大于零且最多保留两位小数的价格。',
-                'Введите цену больше нуля, не более двух знаков после запятой.'
-            ],
-            'Change the amount you receive per item for {p0} to {p1}?': [
-                '将 {p0} 每件物品的税后收入改为 {p1}？',
-                'Изменить сумму, получаемую за предмет {p0}, на {p1}?'
-            ],
-            'Submitted. Confirm in the Steam mobile app or by email, then refresh the list.': [
-                '已提交，请在 Steam 手机应用或邮件中确认后刷新列表。',
-                'Отправлено. Подтвердите в приложении Steam или по почте, затем обновите список.'
-            ],
-            'Price updated. Refresh the list to see the final Steam price.': [
-                '价格已更新，请刷新列表查看 Steam 的最终价格。',
-                'Цена обновлена. Обновите список, чтобы увидеть итоговую цену Steam.'
-            ],
-            '{p0} Refresh to verify the result before trying again.': [
-                '{p0} 请刷新核对结果后再重试。',
-                '{p0} Обновите страницу и проверьте результат перед повторной попыткой.'
-            ],
-            'Remove this item': [
-                '下架此物品',
-                'Снять этот предмет с продажи'
+            'Steam’s Modify window could not be opened. Refresh the page or use Show original Steam list.': [
+                '无法打开 Steam 原生修改窗口，请刷新页面或使用“显示 Steam 原始列表”。',
+                'Не удалось открыть окно изменения Steam. Обновите страницу или нажмите «Показать исходный список Steam».'
             ],
             'Search names, games, types, prices…': [
                 '搜索物品名、游戏、类型、价格…',
@@ -1245,7 +1205,7 @@
             return { items, start, more, total, paged };
         }
 
-        function modernRow(entry, kind) {
+        function modernRow(entry, kind, nativeOffset = null) {
             const buy = kind === 'buyorders';
             const data = buy ? entry.order : entry.listing;
             const description = entry.description || {};
@@ -1254,6 +1214,7 @@
             const price = buy ? Number(data.price) : seller + Number(data.steam_fee_per_unit ?? data.steam_fee ?? 0) + Number(data.publisher_fee_per_unit ?? data.publisher_fee ?? 0);
             return {
                 id: String(buy ? data.buy_orderid : data.listingid),
+                nativeOffset,
                 name: description.market_name || description.name || data.hash_name,
                 type: description.type || '',
                 game: description.tags?.find(t => t.category === 'Game')?.localized_tag_name || (Number(description.appid) === 753 ? t('Steam Community Items') : ''),
@@ -1406,10 +1367,10 @@
             state.status.textContent = t('Loading items…');
             try {
                 const pages = fresh ? [] : seedRows(state.kind);
-                const rows = new Map(pages.flatMap(page => page.items).map(e => {
-                    const row = modernRow(e, state.kind);
+                const rows = new Map(pages.flatMap(page => page.items.map((entry, index) => {
+                    const row = modernRow(entry, state.kind, page.start + index);
                     return [row.id, row];
-                }));
+                })));
                 const publish = () => {
                     if (!state.controller.signal.aborted) {
                         state.rows = Array.from(rows.values()).filter(row => !state.item || matchesItem(row, state.item));
@@ -1433,8 +1394,8 @@
                         const entries = batch.items;
                         paged ||= batch.paged;
                         const previousSize = rows.size;
-                        entries.forEach(entry => {
-                            const row = modernRow(entry, state.kind);
+                        entries.forEach((entry, index) => {
+                            const row = modernRow(entry, state.kind, offset + index);
                             rows.set(row.id, row);
                         });
                         more = batch.more;
@@ -2186,59 +2147,72 @@
             }
         }
 
-        function modifyOrder(state, row) {
+        function* nativeReactProps(node) {
+            // Read Steam's row and pager props, avoiding translated labels and CSS-module hashes.
+            const element = node.wrappedJSObject || node;
+            const key = Object.getOwnPropertyNames(element).find(name => name.startsWith('__reactFiber$') || name.startsWith('__reactInternalInstance$'));
+            const visited = new Set();
+            for (let fiber = element[key]; fiber && !visited.has(fiber); fiber = fiber.return) {
+                visited.add(fiber);
+                if (fiber.memoizedProps && typeof fiber.memoizedProps === 'object') {
+                    yield fiber.memoizedProps;
+                }
+            }
+        }
+
+        function nativeListingControls(id) {
+            let pager;
+            for (const node of unsafeWindow.document.querySelectorAll('button')) {
+                if (node.closest('.see-modern-market, dialog, [role=dialog], [aria-modal=true]')) {
+                    continue;
+                }
+                for (const props of nativeReactProps(node)) {
+                    if (!node.disabled && String(props.activeListing?.listing?.listingid) === id) {
+                        return { button: node, pager };
+                    }
+                    if (typeof props.onChangePage === 'function' && Number.isSafeInteger(props.cPerPage) && props.cPerPage > 0
+                        && props.query?.data?.rgItems?.some(item => item.listing)) {
+                        pager = props;
+                    }
+                }
+            }
+            return { pager };
+        }
+
+        async function modifyOrder(state, row) {
             if (state.busy || state.loading) {
                 return;
             }
-            if (!row.currency) {
-                state.status.textContent = t('Cannot determine the listing currency. Please refresh the page or modify it in the original Steam list.');
-                return;
+            const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(15000)]);
+            state.busy = true;
+            state.notice = t('Opening Steam’s Modify window…');
+            renderOrders(state);
+            let navigated = false;
+            try {
+                while (true) {
+                    signal.throwIfAborted();
+                    const controls = nativeListingControls(row.id);
+                    if (controls.button) {
+                        controls.button.click();
+                        state.notice = '';
+                        return;
+                    }
+                    if (!navigated && !state.item && Number.isSafeInteger(row.nativeOffset) && controls.pager) {
+                        controls.pager.onChangePage(Math.floor(row.nativeOffset / controls.pager.cPerPage));
+                        navigated = true;
+                    }
+                    await pause(100, signal);
+                }
+            } catch {
+                if (!state.controller.signal.aborted) {
+                    state.notice = t('Steam’s Modify window could not be opened. Refresh the page or use Show original Steam list.');
+                }
+            } finally {
+                state.busy = false;
+                if (!state.controller.signal.aborted) {
+                    renderOrders(state);
+                }
             }
-            const dialog = element('dialog', null, 'see-market-dialog');
-            state.host.append(dialog);
-            dialog.append(element('h3', t('Modify listing')), element('p', row.name), element('p', t('Asking price: {p0} · Typical price: {p1}', { p0: row.priceText, p1: row.typicalText })));
-            const label = element('label', t('You receive per item (after fees):'));
-            const input = element('input');
-            input.type = 'number';
-            input.min = '0.01';
-            input.step = '0.01';
-            input.value = ((row.seller ?? numberFromPrice(row.sellerText)) / 100).toFixed(2);
-            label.append(input);
-            dialog.append(label);
-            const message = element('p', t('Lowering the price may require confirmation in the Steam mobile app or by email.'), 'see-status');
-            dialog.append(message);
-            const controls = element('div', null, 'see-toolbar');
-            dialog.append(controls);
-            const save = button(t('Save price'), async () => {
-                const value = Number(input.value);
-                const cents = Math.round(value * 100);
-                if (!input.value || !Number.isFinite(value) || cents < 1 || Math.abs(value * 100 - cents) > 0.00001) {
-                    message.textContent = t('Enter a price greater than zero with at most two decimal places.');
-                    return;
-                }
-                if (!unsafeWindow.confirm(t('Change the amount you receive per item for {p0} to {p1}?', { p0: row.name, p1: money(cents, row.currency) }))) {
-                    return;
-                }
-                save.disabled = true;
-                remove.disabled = true;
-                close.disabled = true;
-                try {
-                    const data = await updateListingPrice(state, row, cents);
-                    message.textContent = data.bRequiresConfirmation ? t('Submitted. Confirm in the Steam mobile app or by email, then refresh the list.') : t('Price updated. Refresh the list to see the final Steam price.');
-                } catch (error) {
-                    message.textContent = t('{p0} Refresh to verify the result before trying again.', { p0: error.message });
-                } finally {
-                    close.disabled = false;
-                    remove.disabled = false;
-                }
-            }, controls);
-            const remove = button(t('Remove this item'), async () => {
-                dialog.close();
-                await removeOrders(state, [row]);
-            }, controls);
-            const close = button(t('Close'), () => dialog.close(), controls);
-            dialog.addEventListener('close', () => dialog.remove(), { once: true });
-            dialog.showModal();
         }
 
         function ordersUI(state) {
@@ -3269,6 +3243,11 @@
 
         injectCss(`
             [data-see-native-market] { display:none !important; }
+            /* Steam mounts its dialog inside the hidden native listing. Reveal only its ancestor path. */
+            [data-see-native-market]:has(dialog[open]),
+            [data-see-native-market] :has(dialog[open]):not(dialog, dialog *) { display:contents !important; }
+            [data-see-native-market]:has(dialog[open]) > :not(dialog[open], :has(dialog[open])),
+            [data-see-native-market] :has(dialog[open]):not(dialog, dialog *) > :not(dialog[open], :has(dialog[open])) { display:none !important; }
             #see-modern-market:empty { display:none; }
             .see-modern-market { color:#d6d7d8; margin-top:16px; font:14px/1.4 Arial,sans-serif; }
             .see-modern-market .see-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:10px 0; }
