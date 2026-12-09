@@ -30,6 +30,13 @@ function entry(id, price = 329, options = {}) {
     };
 }
 
+function individualEntry(id, price = 400, options = {}) {
+    const name = options.name || 'Bloodfeather Feast';
+    const item = entry(id, price, { type: 'Immortal', ...options, name });
+    Object.assign(item.description, { appid: options.appid || 570, commodity: false, market_hash_name: name });
+    return item;
+}
+
 function query(kind, entries, more = false) {
     return {
         queryKey: kind === 'buyorders' ? ['buy_orders', true] : ['listings', { category: 'active', bGetAllData: true }],
@@ -1038,12 +1045,12 @@ test('listing-only and buy-order algorithms skip unused price history requests',
     }
 });
 
-test('finished checks distinguish failed and unsupported prices from blue pending work', async t => {
-    const unsupported = entry('3', 300, { name: 'Unique item', type: 'Other' });
-    unsupported.description.commodity = false;
+test('finished checks distinguish failed prices from pending work and check non-commodity items', async t => {
+    const unique = entry('3', 300, { name: 'Unique item', type: 'Other' });
+    unique.description.commodity = false;
     const normal = pricingService();
     let finish;
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 300, { name: 'Checked', type: 'Other' }), entry('2', 300, { name: 'Unavailable', type: 'Other' }), unsupported])], (url, options) => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 300, { name: 'Checked', type: 'Other' }), entry('2', 300, { name: 'Unavailable', type: 'Other' }), unique])], (url, options) => {
         if (url.pathname === '/market/orderbook' && JSON.parse(url.searchParams.get('qp'))[1] === '123-Unavailable') {
             return new Promise(resolve => {
                 finish = resolve;
@@ -1057,11 +1064,11 @@ test('finished checks distinguish failed and unsupported prices from blue pendin
     assert.equal(cells()[1].dataset.seePriceRating, 'unchecked');
     finish(response({ data: { success: false } }));
     await waitFor(() => pricingDone(app));
-    assert.deepEqual(cells().map(cell => cell.dataset.seePriceRating), ['fair', 'unavailable', 'unsupported']);
+    assert.deepEqual(cells().map(cell => cell.dataset.seePriceRating), ['fair', 'unavailable', 'fair']);
     assert.equal(app.window.getComputedStyle(cells()[1]).backgroundColor, 'rgb(73, 81, 90)');
-    assert.equal(app.window.getComputedStyle(cells()[2]).backgroundColor, 'rgb(73, 81, 90)');
+    assert.equal(app.window.getComputedStyle(cells()[2]).backgroundColor, 'rgb(73, 100, 36)');
     assert.match(cells()[1].title, /Price unavailable: Steam did not return a complete order book/);
-    assert.match(cells()[2].title, /This item has no order book/);
+    assert.match(cells()[2].title, /Market reference for this item type; instance attributes may affect value/);
     assert.equal(app.click('Select overpriced').disabled, true);
 });
 
@@ -1613,7 +1620,115 @@ test('non-commodity CS2 pages preserve individual listings and make no order-boo
     }
 });
 
-test('price checks and repricing skip non-commodity listings without any extra reads', async t => {
+test('Bloodfeather Feast listings get fee-aware colors and selection with one shared price check', async t => {
+    const items = [400, 300, 200].map((price, i) => individualEntry(String(i + 1), price));
+    items.forEach((item, i) => {
+        item.description.commodity = [false, 0, '0'][i];
+    });
+    const normal = pricingService({ fees: feeRules, wallet: walletRules, book: bookData(200) });
+    const app = boot(t, 'activelistings', [query('activelistings', items)], (url, options) => {
+        if (url.pathname === '/market/orderbook') {
+            assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [570, 'Bloodfeather Feast']);
+        }
+        return normal(url, options);
+    }, 'en-US', { pricing: true });
+    await waitFor(() => pricingDone(app));
+    const cells = app.rows().map(row => row.querySelector('[data-see-price-rating]'));
+    assert.deepEqual(cells.map(cell => cell.dataset.seePriceRating), ['overpriced', 'fair', 'underpriced']);
+    assert.ok(cells.every(cell => cell.title.includes('Calculated price: HK$3.00')));
+    assert.ok(cells.every(cell => cell.title.includes('instance attributes may affect value')));
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 1);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/pricehistory/')).length, 1);
+    assert.equal(app.calls.filter(call => call.url.includes('QueryFeeStructure')).length, 1);
+    app.click('Select overpriced');
+    assert.deepEqual(app.rows().filter(row => row.querySelector('input').checked).map(row => row.dataset.id), ['1']);
+});
+
+test('non-commodity price checks keep all four algorithms and configured miscellaneous price bounds', async t => {
+    for (const [algorithm, minimum, maximum, expected] of [[1, 0, 10, '3.00'], [2, 0, 10, '2.50'], [3, 0, 10, '2.49'], [4, 0, 10, '3.00'], [2, 2.75, 10, '2.75'], [1, 0, 2.25, '2.25']]) {
+        const app = boot(t, 'activelistings', [query('activelistings', [individualEntry('1')])], pricingService(), 'en-US', {
+            pricing: true,
+            settings: { SETTING_PRICE_ALGORITHM: algorithm, SETTING_MIN_MISC_PRICE: minimum, SETTING_MAX_MISC_PRICE: maximum }
+        });
+        await waitFor(() => pricingDone(app));
+        const cell = app.rows()[0].querySelector('[data-see-price-rating]');
+        assert.equal(cell.dataset.seePriceRating, 'overpriced');
+        assert.ok(cell.title.includes(`Calculated price: HK$${expected}`), cell.title);
+        assert.equal(app.calls.some(call => call.url.startsWith('/market/pricehistory/')), algorithm === 1 || algorithm === 4);
+    }
+});
+
+test('CS2 instances compare within their exact wear variant instead of a shared market group', async t => {
+    const names = ['M4A1-S | Cyrex (Factory New)', 'M4A1-S | Cyrex (Field-Tested)'];
+    const items = names.map((name, i) => {
+        const item = individualEntry(String(i + 1), 300, { appid: 730, name });
+        item.description.market_bucket_group_id = 'G183C20E8023004';
+        return item;
+    });
+    const normal = pricingService();
+    const app = boot(t, 'activelistings', [query('activelistings', items)], (url, options) => {
+        if (url.pathname === '/market/orderbook') {
+            const [appid, name] = JSON.parse(url.searchParams.get('qp'));
+            assert.equal(appid, 730);
+            assert.ok(names.includes(name));
+            return response({ data: { success: true, data: bookData(name === names[0] ? 250 : 350) } });
+        }
+        return normal(url, options);
+    }, 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
+    await waitFor(() => pricingDone(app));
+    assert.deepEqual(app.rows().map(row => row.querySelector('[data-see-price-rating]').dataset.seePriceRating), ['overpriced', 'underpriced']);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 2);
+});
+
+test('failed non-commodity price checks remain unavailable for currency mismatches and rate limits', async t => {
+    for (const failure of ['currency', 'rate']) {
+        const normal = pricingService();
+        const items = [individualEntry('1'), individualEntry('2', 400, { name: 'Another individual item' })];
+        const app = boot(t, 'activelistings', [query('activelistings', items)], (url, options) => {
+            if (url.pathname === '/market/orderbook') {
+                return failure === 'currency' ? response({ data: { success: true, data: { ...bookData(), eCurrency: 1 } } }) : response({}, 429);
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true });
+        await waitFor(() => pricingDone(app));
+        const cells = app.rows().map(row => row.querySelector('[data-see-price-rating]'));
+        assert.deepEqual(cells.map(cell => cell.dataset.seePriceRating), ['unavailable', 'unavailable']);
+        assert.match(cells[0].title, failure === 'currency' ? /currency does not match the listing/ : /429/);
+        assert.equal(app.click('Select overpriced').disabled, true);
+        assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, failure === 'currency' ? 2 : 1);
+        if (failure === 'rate') {
+            assert.match(cells[1].title, /Not checked because the price check stopped/);
+        }
+    }
+});
+
+test('instance-specific price reference notes follow Steam language', async t => {
+    for (const [language, expected] of [['en-US', /instance attributes may affect value/], ['zh-CN', /具体实例的属性可能影响价值/], ['ru-RU', /индивидуальные свойства могут влиять на стоимость/]]) {
+        const app = boot(t, 'activelistings', [query('activelistings', [individualEntry('1')])], pricingService(), language, { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
+        await waitFor(() => app.document.querySelector('[data-see-price-rating=overpriced]'));
+        assert.match(app.rows()[0].querySelector('[data-see-price-rating]').title, expected);
+    }
+});
+
+test('non-commodity item pages color own listings without adding controls to individual public listings', async t => {
+    const matching = individualEntry('1');
+    delete matching.description.commodity; // The page loader can supply the commodity flag.
+    const html = '<div id="own-panel"><div style="--columns:max-content max-content 1fr"><button>Modify</button></div></div><div id="individual-listings"><article>Unique item attributes</article></div>';
+    const app = boot(t, 'listings/570/Bloodfeather%20Feast', [query('activelistings', [matching, entry('2')])], pricingService(), 'en-US', {
+        pricing: true, html,
+        loaderData: [{ appid: 570, bCommodity: false, listingQuery: { appid: 570, strItemName: 'Bloodfeather Feast' }, myOrders: { rgSellOrders: [{ listingid: '1' }], rgBuyOrders: [] } }]
+    });
+    await waitFor(() => pricingDone(app));
+    assert.equal(app.rows().length, 1);
+    const cell = app.rows()[0].querySelector('[data-see-price-rating]');
+    assert.equal(cell.dataset.seePriceRating, 'overpriced');
+    assert.match(cell.title, /instance attributes may affect value/);
+    assert.equal(app.document.querySelector('#individual-listings').outerHTML, '<div id="individual-listings"><article>Unique item attributes</article></div>');
+    assert.equal(app.document.querySelector('[data-see-orderbook-side], [data-see-book-controls]'), null);
+    assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 1);
+});
+
+test('non-commodity CS2 listings get price checks by exact name while automatic repricing stays skipped', async t => {
     for (const mixed of [false, true]) {
         const unique = entry('1', 400, { name: 'M4A1-S | Cyrex (Factory New)', type: 'Covert Rifle' });
         Object.assign(unique.description, { appid: 730, commodity: false, market_hash_name: unique.description.name, market_bucket_group_id: 'G183C20E8023004' });
@@ -1622,19 +1737,21 @@ test('price checks and repricing skip non-commodity listings without any extra r
         const normal = pricingService();
         const app = boot(t, 'activelistings', [query('activelistings', mixed ? [unique, commodity] : [unique])], (url, options) => {
             if (url.pathname === '/market/orderbook') {
-                assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [730, commodity.description.name]);
+                const [appid, name] = JSON.parse(url.searchParams.get('qp'));
+                assert.equal(appid, 730);
+                assert.ok([unique.description.name, commodity.description.name].includes(name));
             }
             return normal(url, options);
         }, 'en-US', { pricing: true });
-        await waitFor(() => mixed ? pricingDone(app) : app.document.querySelector('.see-price-status').textContent === 'This item has no order book.');
-        assert.equal(app.rows()[0].querySelector('[data-see-price-rating]').dataset.seePriceRating, 'unsupported');
-        assert.match(app.rows()[0].querySelector('td[title]').title, /This item has no order book/);
+        await waitFor(() => pricingDone(app));
+        assert.equal(app.rows()[0].querySelector('[data-see-price-rating]').dataset.seePriceRating, 'overpriced');
+        assert.match(app.rows()[0].querySelector('td[title]').title, /Calculated price: HK\$3.00/);
         const requests = app.calls.length;
-        assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, mixed ? 1 : 0);
+        assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, mixed ? 2 : 1);
         app.click('Select All');
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('listings ready'));
-        assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /No order book; skipped/);
+        assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /Instance-specific item; automatic repricing skipped/);
         assert.equal(app.calls.length, requests);
         const apply = [...app.document.querySelectorAll('.see-reprice-dialog button')].find(button => button.textContent === 'Apply price changes');
         assert.equal(apply.disabled, !mixed);
