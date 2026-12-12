@@ -166,7 +166,9 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
     window.AbortSignal = config.abortSignal || AbortSignal;
     window.AbortController = AbortController;
     window.confirm = () => true;
-    window.document.cookie = 'sessionid=test-session';
+    if (config.sessionCookie !== false) {
+        window.document.cookie = 'sessionid=test-session';
+    }
     window.HTMLDialogElement.prototype.showModal = function () {
  this.open = true; 
 };
@@ -500,8 +502,45 @@ test('header selection is scoped to filtered rows and indicates partial selectio
     assert.ok(app.document.querySelector('thead input').checked);
 });
 
-test('sell removal recognizes the legacy empty-array response, while unknown responses stop', async t => {
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2')])], (url, options, number) => response(number === 1 ? [] : {}));
+test('native cancellations do not require a readable session cookie for sell listings or buy orders', async t => {
+    const ids = ['9007199254740993123', '9007199254740993124'];
+    for (const kind of ['activelistings', 'buyorders']) {
+        const submitted = [];
+        const app = boot(t, kind, [query(kind, ids.map(id => entry(id)))], (url, options) => {
+            assert.equal(url.pathname, '/market/actions');
+            assert.equal(options.method, 'POST');
+            assert.equal(options.credentials, 'same-origin');
+            assert.equal(options.headers['x-valve-request-type'], 'mutationAction');
+            assert.equal(options.headers['Content-Type'], 'application/json; charset=utf-8');
+            submitted.push(JSON.parse(options.body));
+            return response({ data: 1 });
+        }, 'en-US', { sessionCookie: false });
+        assert.doesNotMatch(app.document.cookie, /sessionid=/);
+        assert.equal(app.window.g_sessionID, undefined);
+        app.click('Select All');
+        app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
+        await waitFor(() => /Successfully cancelled|operation stopped/.test(app.document.querySelector('[role=status]').textContent));
+        assert.deepEqual(app.rows().map(row => row.dataset.id), []);
+        assert.deepEqual(submitted, ids.map(id => ({ m: kind === 'buyorders' ? 'CancelBuyOrder' : 'CancelSellListing', mp: [id] })));
+        assert.match(app.document.querySelector('[role=status]').textContent, /Successfully cancelled 2 items/);
+        assert.equal(app.document.querySelectorAll('tbody input:checked').length, 0);
+    }
+});
+
+test('single buy-order cancellation uses the native action without a session cookie and leaves other orders intact', async t => {
+    const app = boot(t, 'buyorders', [query('buyorders', [entry('1'), entry('9007199254740993123')])], (url, options) => {
+        assert.equal(url.pathname, '/market/actions');
+        assert.deepEqual(JSON.parse(options.body), { m: 'CancelBuyOrder', mp: ['9007199254740993123'] });
+        return response({ data: 1 });
+    }, 'en-US', { sessionCookie: false });
+    app.rows()[1].querySelector('button').click();
+    await waitFor(() => /Successfully cancelled|operation stopped/.test(app.document.querySelector('[role=status]').textContent));
+    assert.deepEqual(app.rows().map(row => row.dataset.id), ['1']);
+    assert.equal(app.calls.length, 1);
+});
+
+test('sell removal accepts native success and stops on an ambiguous response', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2')])], (url, options, number) => response(number === 1 ? { data: 1 } : {}));
     app.click('Select All');
     app.click('Remove selected');
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
@@ -513,8 +552,9 @@ test('batch removal confirms hidden selections, sends exact string IDs and stops
     const confirmations = [];
     const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123', 329, { name: 'Hidden' }), entry('2', 329, { name: 'Visible' })])], (url, options) => {
         assert.equal(options.method, 'POST');
-        assert.equal(options.body.get('sessionid'), 'test-session');
-        return response({ success: false, message: 'denied' });
+        assert.equal(url.pathname, '/market/actions');
+        assert.deepEqual(JSON.parse(options.body), { m: 'CancelSellListing', mp: ['9007199254740993123'] });
+        return response({ data: 2 });
     });
     app.click('Select All');
     app.search('Visible');
@@ -530,7 +570,7 @@ test('batch removal confirms hidden selections, sends exact string IDs and stops
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
     assert.match(confirmations.at(-1), /Hidden selected items: 1/);
     assert.equal(app.calls.length, 1);
-    assert.match(app.calls[0].url, /9007199254740993123$/);
+    assert.match(app.document.querySelector('[role=status]').textContent, /Steam did not confirm cancellation \(2\)/);
     app.search('');
     assert.equal(app.rows().length, 2);
     assert.equal(app.document.querySelectorAll('tbody input:checked').length, 2);
@@ -538,15 +578,63 @@ test('batch removal confirms hidden selections, sends exact string IDs and stops
 
 test('successful batch removal deletes only confirmed successes and updates zero counts', async t => {
     const app = boot(t, 'buyorders', [query('buyorders', [entry('1'), entry('2')])], (url, options) => {
-        assert.equal(url.pathname, '/market/cancelbuyorder/');
-        assert.equal(options.body.get('buy_orderid'), String(app.calls.length));
-        return response({ success: 1 });
+        assert.equal(url.pathname, '/market/actions');
+        assert.deepEqual(JSON.parse(options.body), { m: 'CancelBuyOrder', mp: [String(app.calls.length)] });
+        return response({ data: 1 });
     });
     app.click('Select All');
     app.click('Cancel selected');
     await waitFor(() => app.calls.length === 2 && app.rows().length === 0);
     assert.match(app.document.querySelector('.see-status').textContent, /0 \/ 0/);
     assert.ok(app.document.querySelector('input[type=checkbox]').disabled);
+});
+
+test('native cancellation rejects failure codes, legacy success bodies and ambiguous results without retrying', async t => {
+    for (const kind of ['activelistings', 'buyorders']) {
+        for (const result of [{ data: 2 }, { data: 10 }, { data: 21 }, { data: null }, { data: true }, { data: { success: 1 } }, { success: 1 }, [], {}]) {
+            const app = boot(t, kind, [query(kind, [entry('1'), entry('2')])], () => response(result), 'en-US', { sessionCookie: false });
+            app.click('Select All');
+            app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
+            await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
+            assert.deepEqual(app.rows().map(row => row.dataset.id), ['1', '2']);
+            assert.equal(app.document.querySelectorAll('tbody input:checked').length, 2);
+            assert.equal(app.calls.length, 1);
+            assert.equal(app.calls[0].url, '/market/actions');
+            assert.match(app.document.querySelector('[role=status]').textContent, /Cancelled 0 items; operation stopped: Steam did not confirm cancellation/);
+        }
+    }
+});
+
+test('a failed cancellation stops the batch after confirmed successes without retrying or falling back', async t => {
+    for (const kind of ['activelistings', 'buyorders']) {
+        for (const failure of [401, 403, 429, 503, 'network', 'json']) {
+            const app = boot(t, kind, [query(kind, [entry('1'), entry('2'), entry('3')])], (url, options, call) => {
+                assert.equal(url.pathname, '/market/actions');
+                if (call === 1) {
+                    return response({ data: 1 });
+                }
+                if (failure === 'network') {
+                    throw new TypeError('Failed to fetch');
+                }
+                if (failure === 'json') {
+                    return {
+                        ok: true, status: 200, json: async () => {
+                            throw new SyntaxError('Not JSON');
+                        }
+                    };
+                }
+                return response({}, failure);
+            }, 'en-US', { sessionCookie: false });
+            app.click('Select All');
+            app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
+            await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
+            assert.deepEqual(app.rows().map(row => row.dataset.id), ['2', '3']);
+            assert.equal(app.document.querySelectorAll('tbody input:checked').length, 2);
+            assert.equal(app.calls.length, 2);
+            assert.match(app.document.querySelector('[role=status]').textContent, /Cancelled 1 items; operation stopped/);
+            assert.deepEqual(app.calls.map(call => JSON.parse(call.options.body).mp), [['1'], ['2']]);
+        }
+    }
 });
 
 test('Modify opens the matching Steam listing by exact ID, even for identically named items', t => {
@@ -1985,21 +2073,22 @@ test('item personal orders can mount from rendered navigation and remain scoped 
     const removed = [];
     const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [query('activelistings', [own, entry('other')], true), query('buyorders', [])], (url, options) => {
         if (options?.method === 'POST') {
-            removed.push(url.pathname);
-            return response([]);
+            assert.equal(url.pathname, '/market/actions');
+            removed.push(JSON.parse(options.body));
+            return response({ data: 1 });
         }
         if (url.pathname === '/market/orderbook') {
             return response({ data: { success: true, data: bookData() } });
         }
         assert.equal(url.searchParams.get('q'), 'QueryMyListings');
         return response({ data: { eResult: 1, bMore: false, rgListings: [second, entry('another')] } });
-    }, 'en-US', { html: '<div><div style="--columns:max-content max-content 1fr"><button>Modify</button></div></div>' });
+    }, 'en-US', { html: '<div><div style="--columns:max-content max-content 1fr"><button>Modify</button></div></div>', sessionCookie: false });
     await waitFor(() => app.rows().length === 2 && ![...app.document.querySelectorAll('button')].find(b => b.textContent === 'Refresh').disabled);
     assert.deepEqual(app.rows().map(r => r.dataset.id), ['1', '2']);
     app.click('Select All');
     app.click('Remove selected');
     await waitFor(() => app.rows().length === 0);
-    assert.deepEqual(removed, ['/market/removelisting/1', '/market/removelisting/2']);
+    assert.deepEqual(removed, [{ m: 'CancelSellListing', mp: ['1'] }, { m: 'CancelSellListing', mp: ['2'] }]);
 });
 
 test('zero publisher fees use Steam defaults and cancelled previews never write prices', async t => {

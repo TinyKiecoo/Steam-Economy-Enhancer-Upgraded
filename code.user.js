@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.11
+// @version            7.8.12
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -297,10 +297,6 @@
             'Selected: {p0}': [
                 '已选物品：{p0}',
                 'Выбрано: {p0}'
-            ],
-            'Steam session not found. Please sign in again and retry.': [
-                '未找到 Steam 会话，请重新登录后重试。',
-                'Сессия Steam не найдена. Войдите снова и повторите попытку.'
             ],
             'Steam did not confirm cancellation ({p0}).': [
                 'Steam 未确认取消操作（{p0}）。',
@@ -1888,17 +1884,14 @@
         }
 
         async function cancelOrder(state, row) {
-            const sessionid = document.cookie.split('; ').find(c => c.startsWith('sessionid='))?.slice(10);
-            if (!sessionid) {
-                throw new Error(t('Steam session not found. Please sign in again and retry.'));
-            }
-            const buy = state.kind === 'buyorders';
-            const body = new URLSearchParams({ sessionid, ...(buy ? { buy_orderid: row.id } : {}) });
-            const result = await jsonRequest(buy ? '/market/cancelbuyorder/' : `/market/removelisting/${row.id}`, state, { method: 'POST', body });
-            // The legacy sell-removal endpoint uses [] for a successful cancellation.
-            const accepted = !buy && Array.isArray(result) && result.length === 0 || result?.success === true || result?.success === 1;
-            if (!accepted) {
-                throw new Error(result?.message || t('Steam did not confirm cancellation ({p0}).', { p0: result?.success ?? t('no result') }));
+            // Match Steam's native actions; an authenticated page need not expose a sessionid cookie.
+            const result = await jsonRequest('/market/actions', state, {
+                method: 'POST',
+                headers: { 'x-valve-request-type': 'mutationAction', 'Content-Type': 'application/json; charset=utf-8' },
+                body: JSON.stringify({ m: state.kind === 'buyorders' ? 'CancelBuyOrder' : 'CancelSellListing', mp: [row.id] })
+            });
+            if (result?.data !== 1) {
+                throw new Error(t('Steam did not confirm cancellation ({p0}).', { p0: result?.data ?? t('no result') }));
             }
         }
 
