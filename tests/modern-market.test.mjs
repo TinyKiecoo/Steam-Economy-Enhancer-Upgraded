@@ -1133,6 +1133,144 @@ test('listing-only and buy-order algorithms skip unused price history requests',
     }
 });
 
+test('repricing applies the configured offset to buyer-paid prices while colors keep the unoffset reference', async t => {
+    for (const [offset, ask, seller] of [[-0.01, 299, 260], [0.01, 301, 262], [0, 300, 261]]) {
+        const normal = pricingService({ fees: feeRules, wallet: walletRules, book: bookData(300) });
+        const submitted = [];
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123', 400, { type: 'Other' })])], (url, options) => {
+            if (options.method === 'POST') {
+                submitted.push(JSON.parse(options.body));
+                return response({ data: { eResult: 1, eUpdateResult: 1 } });
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2, SETTING_PRICE_OFFSET: offset } });
+        await waitFor(() => pricingDone(app));
+        const cell = app.rows()[0].querySelector('[data-see-price-rating]');
+        assert.equal(cell.dataset.seePriceRating, 'overpriced');
+        assert.match(cell.title, /Calculated price: HK\$3.00/);
+        const reads = app.calls.length;
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+        const preview = app.document.querySelector('.see-reprice-dialog');
+        assert.equal(preview.querySelectorAll('th')[2].textContent, 'Calculated price');
+        assert.equal(preview.querySelector('tbody tr').cells[2].textContent, 'HK$3.00');
+        assert.equal(preview.querySelector('tbody tr').cells[3].textContent, `HK$${(ask / 100).toFixed(2)}`);
+        assert.equal(app.calls.length, reads);
+        app.click('Apply price changes');
+        await waitFor(() => preview.textContent.includes('Updated 1 listings.'));
+        assert.deepEqual(submitted, [{ m: 'UpdateSellListingPrice', mp: ['9007199254740993123', seller, 2029] }]);
+        assert.ok(app.rows()[0].textContent.includes(`HK$${(ask / 100).toFixed(2)}`));
+    }
+});
+
+test('colors and submitted reprices follow all four algorithms, including weighted history and missing buy orders', async t => {
+    const now = Date.now();
+    const history = [[new Date(now - 3600000).toISOString(), 4, '1'], [new Date(now - 7200000).toISOString(), 6, '3'], [new Date(now - 14400000).toISOString(), 100, '999']];
+    for (const [algorithm, buy, reference, rating] of [[1, 200, 550, 'underpriced'], [2, 200, 300, 'overpriced'], [3, 200, 200, 'overpriced'], [4, 200, 550, 'underpriced'], [3, 0, 300, 'overpriced'], [3, -2, 300, 'overpriced']]) {
+        const normal = pricingService({ book: { ...bookData(300), amtMaxBuyOrder: buy }, history });
+        const submitted = [];
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => {
+            if (options.method === 'POST') {
+                submitted.push(JSON.parse(options.body).mp);
+                return response({ data: { eResult: 1, eUpdateResult: 1 } });
+            }
+            return normal(url, options);
+        }, 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: algorithm, SETTING_PRICE_OFFSET: -0.01, SETTING_PRICE_HISTORY_HOURS: 3 } });
+        await waitFor(() => pricingDone(app));
+        const cell = app.rows()[0].querySelector('[data-see-price-rating]');
+        assert.equal(cell.dataset.seePriceRating, rating);
+        assert.ok(cell.title.includes(`HK$${(reference / 100).toFixed(2)}`), cell.title);
+        const reads = app.calls.length;
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+        const preview = app.document.querySelector('.see-reprice-dialog');
+        assert.equal(preview.querySelector('tbody tr').cells[2].textContent, `HK$${(reference / 100).toFixed(2)}`);
+        assert.equal(preview.querySelector('tbody tr').cells[3].textContent, `HK$${((reference - 1) / 100).toFixed(2)}`);
+        assert.equal(app.calls.length, reads);
+        assert.equal(app.calls.some(call => call.url.startsWith('/market/pricehistory/')), algorithm === 1 || algorithm === 4);
+        assert.equal(app.calls.some(call => call.url.startsWith('/market/orderbook')), algorithm !== 4);
+        app.click('Apply price changes');
+        await waitFor(() => preview.textContent.includes('Updated 1 listings.'));
+        assert.deepEqual(submitted, [['1', reference - 1, 2029]]);
+    }
+});
+
+test('offsets apply before minimum and maximum limits, then respect wallet rounding', async t => {
+    const cases = [
+        { ask: 300, offset: -10, minimum: 2, maximum: 4, expected: 200 },
+        { ask: 300, offset: 10, minimum: 2, maximum: 4, expected: 400 },
+        { ask: 800, offset: -4.01, minimum: 2, maximum: 5, expected: 399 },
+        { ask: 100, offset: 3, minimum: 2, maximum: 6, expected: 400 },
+        { ask: 299, offset: -0.01, minimum: 2.85, maximum: 3.05, expected: 290, rounding: true }
+    ];
+    for (const { ask, offset, minimum, maximum, expected, rounding } of cases) {
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 1000, { type: 'Other' })])], pricingService({
+            book: { ...bookData(ask), amtMaxBuyOrder: 0 },
+            ...(rounding ? { wallet: { ...walletRules, wallet_market_minimum: '10', wallet_currency_increment: '10' }, fees: { steam_fee: { fee_rate: 0.05, fee_cap: '10' }, publisher_fee: { fee_rate: 0.1, fee_cap: '20' } } } : {})
+        }), 'en-US', { settings: { SETTING_PRICE_ALGORITHM: 2, SETTING_PRICE_OFFSET: offset, SETTING_MIN_MISC_PRICE: minimum, SETTING_MAX_MISC_PRICE: maximum } });
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+        assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, `HK$${(expected / 100).toFixed(2)}`);
+        assert.equal(app.calls.some(call => call.options.method === 'POST'), false);
+    }
+});
+
+test('repricing follows the low-quantity setting used by price colors', async t => {
+    for (const [ignoreLowest, reference] of [[1, 300], [0, 200]]) {
+        const book = { ...bookData(200), amtMaxBuyOrder: 100, rgCompactSellOrders: [200, 1, 300, 20] };
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], pricingService({ book }), 'en-US', {
+            pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2, SETTING_PRICE_OFFSET: -0.01, SETTING_PRICE_IGNORE_LOWEST_Q: ignoreLowest }
+        });
+        await waitFor(() => pricingDone(app));
+        assert.ok(app.rows()[0].querySelector('[data-see-price-rating]').title.includes(`HK$${(reference / 100).toFixed(2)}`));
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+        assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, `HK$${((reference - 1) / 100).toFixed(2)}`);
+    }
+});
+
+test('settings changes and Refresh prices reuse or replace the history snapshot for both colors and repricing', async t => {
+    let price = 3;
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 600, { type: 'Other' })])], (url, options) => pricingService({ history: [[new Date().toISOString(), price, '1']] })(url, options), 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
+    await waitFor(() => pricingDone(app));
+    const initial = app.calls.length;
+    app.click('SEE settings');
+    app.document.querySelector('#SETTING_PRICE_ALGORITHM').value = '4';
+    app.document.querySelector('#SETTING_PRICE_OFFSET').value = '-0.01';
+    app.click('Save settings');
+    await waitFor(() => app.rows()[0].querySelector('[data-see-price-rating]').title.includes('HK$3.00'));
+    assert.equal(app.calls.length, initial + 1);
+    app.click('Select All');
+    app.click('Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
+    assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, 'HK$2.99');
+    assert.equal(app.calls.length, initial + 1);
+    price = 4.5;
+    app.click('Refresh prices');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog tbody tr')?.cells[3].textContent === 'HK$4.49');
+    assert.equal(app.calls.length, initial + 4); // Wallet, fee rules and history; no order book for algorithm 4.
+    app.click('Close');
+    await waitFor(() => app.rows()[0].querySelector('[data-see-price-rating]').title.includes('HK$4.50'));
+    assert.equal(app.calls.length, initial + 4);
+});
+
+test('history-based repricing stops when its required history is unavailable', async t => {
+    for (const algorithm of [1, 4]) {
+        const normal = pricingService();
+        const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => url.pathname === '/market/pricehistory/' ? response({ success: false }) : normal(url, options), 'en-US', { settings: { SETTING_PRICE_ALGORITHM: algorithm } });
+        app.click('Select All');
+        app.click('Reprice selected');
+        await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('Could not prepare prices'));
+        assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /Steam price history is unavailable/);
+        assert.equal([...app.document.querySelectorAll('.see-reprice-dialog button')].find(button => button.textContent === 'Apply price changes').disabled, true);
+        assert.equal(app.calls.some(call => call.options.method === 'POST'), false);
+    }
+});
+
 test('finished checks distinguish failed prices from pending work and check non-commodity items', async t => {
     const unique = entry('3', 300, { name: 'Unique item', type: 'Other' });
     unique.description.commodity = false;
@@ -1404,7 +1542,7 @@ test('200 checked listings open a price preview without any repeated reads or ex
 
 test('Refresh prices explicitly replaces the shared snapshot, and reopening reuses it', async t => {
     let ask = 250;
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => pricingService({ book: bookData(ask) })(url, options), 'en-US', { pricing: true });
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => pricingService({ book: bookData(ask) })(url, options), 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
     await waitFor(() => pricingDone(app));
     const requests = app.calls.length;
     app.click('Select All');
@@ -1561,6 +1699,9 @@ function repriceService(mutate, { wallet = walletRules, fees = feeRules, ask = 3
         }
         if (url.pathname === '/market/orderbook') {
             return response({ data: { success: true, data: bookData(ask) } });
+        }
+        if (url.pathname === '/market/pricehistory/') {
+            return response({ success: true, prices: [[new Date().toISOString(), ask / 100, '1']] });
         }
         assert.equal(url.searchParams.get('q'), 'QueryFeeStructure');
         assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [753, 29]);
