@@ -150,11 +150,13 @@ async function waitFor(check, attempts = 200) {
 }
 
 function boot(t, kind = 'activelistings', queries = [], handler = () => assert.fail('Unexpected request'), language = 'en-US', config = {}) {
-    const dom = new JSDOM(`<!doctype html><html lang="${language}"><head></head><body><main>${config.html ?? navigation}</main></body></html>`, {
+    const header = config.header === false || /<header\b|id="global_header"/.test(config.html || '') ? '' : '<header><div><a id="default-install" href="https://store.steampowered.com/about/">Install Steam</a></div></header>';
+    const dom = new JSDOM(`<!doctype html><html lang="${language}"><head></head><body>${header}<main>${config.html ?? navigation}</main></body></html>`, {
         url: `https://steamcommunity.com/market/${kind}`,
         runScripts: 'outside-only'
     });
     const { window } = dom;
+    Object.defineProperty(window.document, 'readyState', { configurable: true, value: config.readyState || 'complete' });
     const calls = [];
     window.SSR = { renderContext: { queryData: JSON.stringify({ queries }) }, loaderData: config.loaderData || [] };
     if (config.ssrLanguage) {
@@ -285,12 +287,13 @@ test('current history SSR and API provide total counts and aligned pages for bro
     const events = Array.from({ length: 1500 }, (_, i) => historyEvent(i, base - i * 3600000));
     const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 50), events.length)], pagedService('history', events));
     await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-    assert.equal(app.document.querySelectorAll('tbody a').length, 500);
-    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '3');
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,500 records \/ 3 pages/);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 50);
+    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '30');
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,500 records \/ 30 pages/);
+    assert.equal(app.calls.length, 0); // The native SSR page already contains all 50 visible rows.
     app.click('2');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
-    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 500');
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 50');
     await searchHistory(app, { from: '2026-11-10', to: '2026-11-10' });
     await waitFor(() => searchComplete(app));
     assert.equal(app.document.querySelectorAll('tbody a').length, 24);
@@ -304,8 +307,8 @@ test('current endpoints load all three tables without SSR snapshots', async t =>
         const entries = Array.from({ length: 120 }, (_, i) => kind === 'history' ? historyEvent(i, Date.now() - i * 1000) : entry(String(i + 1)));
         const app = boot(t, kind, [], pagedService(kind, entries));
         await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-        assert.equal(app.document.querySelectorAll('tbody a').length, 120);
-        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[0, 50], [50, 50], [100, 50]]);
+        assert.equal(app.document.querySelectorAll('tbody a').length, kind === 'history' ? 50 : 120);
+        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), kind === 'history' ? [[0, 50]] : [[0, 50], [50, 50], [100, 50]]);
     }
 });
 
@@ -316,7 +319,7 @@ test('all standalone pages mount with absolute URLs and nested tabs despite surr
         const app = boot(t, kind, [pagedQuery(kind, entries.slice(0, 50), 70)], pagedService(kind, entries), 'en-US', { html: `<div id="page-wrapper">${tabs}</div><div id="unrelated">Other content</div>` });
         await waitFor(() => !app.document.querySelector('#see-modern-market [role=status]')?.textContent.startsWith('Loading'));
         assert.ok(app.document.querySelector('#see-modern-market'));
-        assert.equal(app.document.querySelectorAll('#see-modern-market tbody tr').length, 70);
+        assert.equal(app.document.querySelectorAll('#see-modern-market tbody tr').length, kind === 'history' ? 50 : 70);
         assert.equal(app.document.querySelector('#market-tabs').nextElementSibling.id, 'see-modern-market');
         assert.equal(app.document.querySelector('#native').hasAttribute('data-see-native-market'), true);
         assert.equal(app.document.querySelector('#native-pager').hasAttribute('data-see-native-market'), true);
@@ -550,8 +553,16 @@ test('nonzero SSR pages cannot skip earlier orders and can seed history at their
     const events = Array.from({ length: 120 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
     const history = boot(t, 'history', [pagedQuery('history', events.slice(50, 100), 120, 1)], pagedService('history', events));
     await waitFor(() => !history.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-    assert.equal(history.document.querySelectorAll('tbody a').length, 120);
+    assert.equal(history.document.querySelectorAll('tbody a').length, 50);
     assert.equal(history.document.querySelector('tbody a').textContent, 'History item 0');
+    assert.equal(history.calls.length, 1);
+    history.click('Next');
+    await waitFor(() => history.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(history.document.querySelector('tbody a').textContent, 'History item 50');
+    assert.equal(history.calls.length, 1); // The nonzero SSR page is reused at its true offset.
+    history.click('Next');
+    await waitFor(() => history.document.querySelector('[aria-current=page]')?.textContent === '3');
+    assert.equal(history.document.querySelectorAll('tbody a').length, 20);
     assert.deepEqual(history.calls.map(call => JSON.parse(new URL(call.url, history.window.location.origin).searchParams.get('qp'))[0]), [0, 100]);
 });
 
@@ -964,26 +975,26 @@ test('missing native controls report a recoverable error without a script-drawn 
     assert.equal(app.document.querySelector('tbody button').disabled, true);
 });
 
-test('history defaults to 500, supports numbered pages, jumps and a partial final page', async t => {
-    const service = historyService(Array.from({ length: 1250 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
+test('history uses 50 rows, supports numbered pages, jumps and a partial final page', async t => {
+    const service = historyService(Array.from({ length: 125 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
     const app = boot(t, 'history', [], (url, options) => {
         assert.equal(options.headers['x-valve-request-type'], 'queryAction');
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 50);
     assert.deepEqual(JSON.parse(new URL(app.calls[0].url, app.window.location.origin).searchParams.get('qp')), [0, 50]);
     assert.match(app.document.querySelector('.see-history-pagination').textContent, /total pages unknown/);
     assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '');
     app.click('2');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
     const jump = app.document.querySelector('input[aria-label="Page number"]');
     jump.value = '3';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '3');
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 250);
-    assert.equal(JSON.parse(new URL(app.calls.at(-1).url, app.window.location.origin).searchParams.get('qp'))[0], 1225);
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,250 records \/ 3 pages/);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 25);
+    assert.equal(JSON.parse(new URL(app.calls.at(-1).url, app.window.location.origin).searchParams.get('qp'))[0], 100);
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /125 records \/ 3 pages/);
     assert.equal(app.click('Next').disabled, true);
 });
 
@@ -996,6 +1007,9 @@ test('history uses SSR rows during rate limits and never requests the removed HT
         assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [50, 25]);
         return response({}, 429);
     });
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(app.calls.length, 0);
+    app.click('Next');
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
     assert.equal(app.document.querySelectorAll('tbody a').length, 50);
     assert.equal(app.document.querySelector('tbody img').width, 32);
@@ -1016,18 +1030,18 @@ test('empty history and malformed pages terminate without false totals or retry 
 });
 
 test('a jump beyond unknown history keeps the current page and allows an earlier jump', async t => {
-    const app = boot(t, 'history', [], historyService(Array.from({ length: 520 }, (_, i) => historyEvent(i, Date.now() - i * 1000))));
-    await waitFor(() => app.document.querySelectorAll('tbody a').length === 500);
+    const app = boot(t, 'history', [], historyService(Array.from({ length: 70 }, (_, i) => historyEvent(i, Date.now() - i * 1000))));
+    await waitFor(() => app.document.querySelectorAll('tbody a').length === 50);
     const jump = app.document.querySelector('[aria-label="Page number"]');
     jump.value = '99';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('Try an earlier page'));
-    assert.equal(app.document.querySelectorAll('tbody a').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 50);
     assert.equal(app.document.querySelector('[aria-current=page]').textContent, '1');
     app.click('Next');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
     assert.equal(app.document.querySelectorAll('tbody a').length, 20);
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /520 records \/ 2 pages/);
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /70 records \/ 2 pages/);
 });
 
 test('duplicate history pages stop loading rather than repeating transactions', async t => {
@@ -1045,9 +1059,14 @@ test('history name search scans all batches and results paginate locally', async
     await searchHistory(app, { name: 'ＮＥＥＤＬＥ' });
     await waitFor(() => searchComplete(app));
     assert.match(app.document.querySelector('[role=status]').textContent, /520 matches/);
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
     const before = app.calls.length;
     app.click('Next');
+    assert.equal(app.calls.length, before);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'Needle 50');
+    app.document.querySelector('[aria-label="Page number"]').value = '11';
+    app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     assert.equal(app.calls.length, before);
     assert.equal(app.document.querySelectorAll('tbody tr').length, 20);
     assert.match(app.document.querySelector('tbody').textContent, /Needle 519/);
@@ -1162,7 +1181,7 @@ test('stopping history name search aborts the pending request and retains result
     assert.equal(app.document.querySelector('tbody a').textContent, 'Needle');
     assert.ok(!app.document.querySelector('[aria-label="Search history by item name"]').disabled);
     app.click('Clear search');
-    await waitFor(() => app.document.querySelectorAll('tbody a').length === 500);
+    await waitFor(() => app.document.querySelectorAll('tbody a').length === 50);
 });
 
 test('stopping during binary date lookup also aborts immediately', async t => {
@@ -1204,7 +1223,11 @@ test('history fills a display page from clamped responses without skipping offse
         offsets.push(start);
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 80);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 50);
+    assert.deepEqual(offsets, [0, 25]);
+    app.click('Next');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 30);
     assert.deepEqual(offsets, [0, 25, 50, 75]);
 });
 
@@ -1217,49 +1240,37 @@ test('history errors retain the current page and provide retry; loading disables
         }
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 50);
     fail = true;
     app.click('Next');
     assert.ok(app.document.querySelector('.see-history-pagination button').disabled);
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
     assert.equal(app.document.querySelector('[aria-current=page]').textContent, '1');
     fail = false;
     app.click('Retry');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
 });
 
-test('changing history page size keeps the current position and rolls back after a failed request', async t => {
-    let fail = false;
-    const service = historyService(Array.from({ length: 1250 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
-    const app = boot(t, 'history', [], url => {
-        if (fail) {
-            return response({}, 429);
-        }
-        return service(url);
-    });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
-    let select = app.document.querySelector('select');
-    select.value = '25';
-    select.dispatchEvent(new app.window.Event('change'));
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 25);
+test('fixed history pages issue one native 50-row request at a time without a page-size selector', async t => {
+    const events = Array.from({ length: 125 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    const app = boot(t, 'history', [], pagedService('history', events));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.document.querySelector('.see-history-pagination select'), null);
+    app.click('Next');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 50);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 50');
     const jump = app.document.querySelector('[aria-label="Page number"]');
-    jump.value = '40';
+    jump.value = '3';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
-    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '40');
-    select = app.document.querySelector('select');
-    fail = true;
-    select.value = '500';
-    select.dispatchEvent(new app.window.Event('change'));
-    await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
-    assert.equal(app.document.querySelector('select').value, '25');
-    fail = false;
-    app.click('Retry');
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
-    select = app.document.querySelector('select');
-    assert.equal(select.value, '500');
-    assert.equal(app.document.querySelector('[aria-current=page]').textContent, '2');
-    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 500');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '3');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 25);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 100');
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))), [[0, 50], [50, 50], [100, 50]]);
+    assert.equal(app.document.querySelector('.see-history-pagination select'), null);
 });
 
 test('untrusted names render as text; native content can be restored; SPA navigation remounts once', async t => {
@@ -1679,15 +1690,31 @@ test('settings target Install Steam rather than the navigation About link and re
     assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
 });
 
-test('a late Steam header moves the existing settings entry out of the page body', async t => {
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])]);
-    const settingsEntry = app.document.querySelector('#see-market-settings');
+test('a late Steam header receives the settings entry without displaying a fallback in the body', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { header: false });
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
     const header = app.document.createElement('header');
     header.innerHTML = '<nav><a href="https://store.steampowered.com/about/">About</a></nav><div><a id="install" href="https://store.steampowered.com/about/?l=russian">Установить Steam</a><button>Account</button></div>';
     app.document.body.prepend(header);
-    await waitFor(() => app.document.querySelector('#install').previousElementSibling === settingsEntry);
+    await waitFor(() => app.document.querySelector('#install').previousElementSibling?.id === 'see-market-settings');
     assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
     assert.equal(header.querySelector('nav #see-market-settings'), null);
+});
+
+test('market settings wait for page load and the Install Steam destination, then appear in place', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { readyState: 'loading' });
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
+    assert.equal(app.rows().length, 1);
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
+    Object.defineProperty(app.document, 'readyState', { configurable: true, value: 'complete' });
+    app.window.dispatchEvent(new app.window.Event('load'));
+    const settings = app.document.querySelector('#see-market-settings');
+    assert.ok(settings);
+    assert.equal(settings.hidden, false);
+    assert.equal(app.document.querySelector('#default-install').parentElement.previousElementSibling, settings);
+    app.click('SEE settings');
+    assert.ok(app.document.querySelector('.see-settings-dialog').open);
 });
 
 test('market settings reject reversed bounds and recalculate colors immediately using cached data', async t => {

@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.14
+// @version            7.8.15
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -629,14 +629,6 @@
             Go: [
                 '跳转',
                 'Перейти'
-            ],
-            'Rows per page': [
-                '每页记录数',
-                'Записей на странице'
-            ],
-            '{p0} per page': [
-                '每页 {p0} 条',
-                '{p0} на странице'
             ],
             'Loading page {p0}…': [
                 '正在加载第 {p0} 页…',
@@ -2337,7 +2329,7 @@
 
         function historyUI(state) {
             state.page = 1;
-            state.pageSize = 500;
+            state.pageSize = 50;
             state.total = null;
             state.historyPages = new Map();
             state.historyPaged = false;
@@ -2689,31 +2681,11 @@
                     }
                 }
             };
-            const size = element('select');
-            size.setAttribute('aria-label', t('Rows per page'));
-            [25, 50, 100, 500].forEach(value => {
-                const option = element('option', t('{p0} per page', { p0: value }));
-                option.value = String(value);
-                size.append(option);
-            });
-            size.value = String(state.pageSize);
-            size.disabled = state.loading;
-            size.addEventListener('change', () => {
-                const firstRecord = (state.page - 1) * state.pageSize;
-                const requestedSize = Number(size.value);
-                if (searching) {
-                    state.pageSize = requestedSize;
-                    state.page = Math.floor(firstRecord / requestedSize) + 1;
-                    showHistoryResults(state);
-                } else {
-                    loadHistory(state, Math.floor(firstRecord / requestedSize) + 1, requestedSize);
-                }
-            });
-            state.pager.append(size, element('span', total == null ? t('Page {p0} · total pages unknown', { p0: state.page }) : t(searching ? '{p0} matches / {p1} pages' : '{p0} records / {p1} pages', { p0: total.toLocaleString(locale), p1: totalPages.toLocaleString(locale) })));
+            state.pager.append(element('span', total == null ? t('Page {p0} · total pages unknown', { p0: state.page }) : t(searching ? '{p0} matches / {p1} pages' : '{p0} records / {p1} pages', { p0: total.toLocaleString(locale), p1: totalPages.toLocaleString(locale) })));
             syncHistorySearch(state);
         }
 
-        async function loadHistory(state, page, pageSize = state.pageSize) {
+        async function loadHistory(state, page) {
             if (state.loading) {
                 return;
             }
@@ -2721,7 +2693,7 @@
             state.status.textContent = t('Loading page {p0}…', { p0: page });
             state.body.style.opacity = '0.5';
             renderPager(state);
-            const start = (page - 1) * pageSize;
+            const start = (page - 1) * state.pageSize;
             try {
                 const rows = [];
                 const run = { controller: state.controller };
@@ -2735,7 +2707,7 @@
                         historyRows(state, rows);
                     }
                     state.status.textContent = t('Loading page {p0}: {p1} records…', { p0: page, p1: rows.length });
-                } while (rows.length < pageSize && more);
+                } while (rows.length < state.pageSize && more);
                 if (state.controller.signal.aborted) {
                     return;
                 }
@@ -2743,14 +2715,13 @@
                     throw new Error(t('No records at this page. Try an earlier page.'));
                 }
                 state.page = page;
-                state.pageSize = pageSize;
                 state.historyHasPage = true;
                 historyRows(state, rows);
                 state.status.textContent = state.total == null
                     ? t('{p0}–{p1} records. More history is available; Steam does not provide a total.', { p0: start + 1, p1: start + rows.length })
                     : t('{p0}–{p1} / {p2} records.', { p0: rows.length ? start + 1 : 0, p1: start + rows.length, p2: state.total.toLocaleString(locale) });
             } catch (error) {
-                showError(state, error, () => loadHistory(state, page, pageSize));
+                showError(state, error, () => loadHistory(state, page));
             } finally {
                 state.loading = false;
                 state.body.style.opacity = '';
@@ -2849,20 +2820,19 @@
         }
 
         function ensureMarketSettings() {
-            if (settingsBar?.isConnected) {
-                placeSettingsEntry(settingsBar);
-                return;
+            if (!settingsBar) {
+                settingsBar = element('span', null, 'see-settings-entry');
+                settingsBar.id = 'see-market-settings';
+                const trigger = element('span');
+                trigger.id = 'see_settings';
+                settingsButton = button('⬖ Steam-Economy-Enhancer-Upgraded', openMarketSettings, trigger);
+                settingsButton.setAttribute('aria-label', t('SEE settings'));
+                settingsBar.append(trigger);
             }
-            const anchor = document.querySelector('main') || document.querySelector('#BG_bottom') || document.body;
-            settingsBar = element('span', null, 'see-settings-entry');
-            settingsBar.id = 'see-market-settings';
-            const trigger = element('span');
-            trigger.id = 'see_settings';
-            settingsButton = button('⬖ Steam-Economy-Enhancer-Upgraded', openMarketSettings, trigger);
-            settingsButton.setAttribute('aria-label', t('SEE settings'));
-            settingsBar.append(trigger);
-            if (!placeSettingsEntry(settingsBar)) {
-                anchor.prepend(settingsBar);
+            // Wait for both page load and the actual header destination; never flash in the body.
+            settingsBar.hidden = document.readyState !== 'complete' || !placeSettingsEntry(settingsBar, true);
+            if (settingsBar.hidden) {
+                settingsBar.remove();
             }
         }
 
@@ -2969,7 +2939,6 @@
             const state = { path, host, home: true, controller: new AbortController(), ownStates: [] };
             view = state;
             const title = element('div', null, 'see-toolbar');
-            title.append(element('strong', 'Steam-Economy-Enhancer-Upgraded'));
             button(t('Show original Steam list'), () => {
                 suppressedPath = path;
                 cleanup();
@@ -2979,11 +2948,7 @@
             for (const kind of ['activelistings', 'buyorders']) {
                 const section = element('section');
                 section.dataset.seeOrderKind = kind;
-                const heading = element('h3');
-                const link = element('a', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders'));
-                link.href = `/market/${kind}`;
-                heading.append(link);
-                section.append(heading);
+                section.append(element('h3', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders')));
                 host.append(section);
                 const own = { host: section, kind, home: true, controller: state.controller, rows: [], selected: new Set(), loading: false, busy: false };
                 own.status = element('div', '', 'see-status');
@@ -3041,7 +3006,7 @@
             const state = { host, path, kind, controller: new AbortController(), rows: [], selected: new Set(), loading: false, busy: false };
             view = state;
             const title = element('div', null, 'see-toolbar');
-            title.append(element('strong', `Steam-Economy-Enhancer-Upgraded · ${kind === 'history' ? t('Market history') : kind === 'buyorders' ? t('Buy orders') : t('Sell listings')}`));
+            title.append(element('strong', kind === 'history' ? t('Market history') : kind === 'buyorders' ? t('Buy orders') : t('Sell listings')));
             button(t('Show original Steam list'), () => {
                 suppressedPath = path;
                 cleanup();
@@ -3489,6 +3454,7 @@
         observer.observe(document.body, { childList: true, subtree: true });
         const timer = setInterval(mount, 1000);
         addEventListener('popstate', mount);
+        addEventListener('load', mount);
         addEventListener('pagehide', event => {
             if (event.persisted) {
                 return;
@@ -3500,6 +3466,7 @@
             clearInterval(timer);
             clearTimeout(scheduled);
             removeEventListener('popstate', mount);
+            removeEventListener('load', mount);
         });
         mount();
     }
@@ -6202,7 +6169,7 @@
     //#endregion
 
     //#region Settings
-    function placeSettingsEntry(entry) {
+    function placeSettingsEntry(entry, requireInstall = false) {
         const actions = document.getElementById('global_action_menu');
         const install = [...document.querySelectorAll('#global_header a[href], #global_action_menu a[href], header a[href], [role=banner] a[href]')].find(link => {
             // Store navigation also has an About link. It must never receive the
@@ -6217,6 +6184,9 @@
                 return false;
             }
         });
+        if (requireInstall && !install) {
+            return false;
+        }
         if (install && entry.classList.contains('see-settings-entry')) {
             const font = getComputedStyle(install);
             for (const property of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant', 'letterSpacing']) {
