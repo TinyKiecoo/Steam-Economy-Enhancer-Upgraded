@@ -6,6 +6,27 @@ import { JSDOM } from 'jsdom';
 const source = await readFile(new URL('../code.user.js', import.meta.url), 'utf8');
 const navigation = '<nav><a href="activelistings">Sell</a><a href="buyorders">Buy</a><a href="history">History</a></nav><div id="native">Steam list</div>';
 
+function nativeListGrid(kind) {
+    const columns = kind === 'history' ? '[plusminus-start] max-content [nameblock-start] 6fr [acted-start] 2fr'
+        : kind === 'buyorders' ? '[nameblock-start] 1fr [quantity-start] max-content [bid-start] max-content'
+            : '[nameblock-start] 1fr [date-start] max-content [price-start] max-content [modify-start] max-content';
+    return `<div class="new-unreadable-class" style="--grid-columns:${columns}"><div>Native ${kind} rows</div></div>`;
+}
+
+function homeOrdersHTML() {
+    return `<div id="account-summary"><div id="summary"><a href="/market/activelistings">Sell count</a><a href="/market/buyorders">Buy count</a><a href="/market/history">History</a></div>
+        <div id="native-sell-panel"><div><span><a href="https://steamcommunity.com/market/activelistings">My listings</a></span><a href="/market/activelistings">View all</a></div>${nativeListGrid('activelistings')}<div>Show 5 / 10 / 15</div></div>
+        <div id="native-buy-panel"><div><span><a href="https://steamcommunity.com/market/buyorders">My buy orders</a></span><a href="/market/buyorders">View all</a></div>${nativeListGrid('buyorders')}<div>Show 5 / 10 / 15</div></div></div>
+        <section id="trending">Steam trending items and search</section>`;
+}
+
+function panelClick(panel, text) {
+    const button = [...panel.querySelectorAll('button')].find(node => node.textContent === text);
+    assert.ok(button, `Missing panel button: ${text}`);
+    button.click();
+    return button;
+}
+
 function entry(id, price = 329, options = {}) {
     return {
         listing: {
@@ -156,7 +177,10 @@ function boot(t, kind = 'activelistings', queries = [], handler = () => assert.f
         window.document.head.append(payload);
         delete window.SSR;
     }
-    window.unsafeWindow = window;
+    window.unsafeWindow = config.navigate ? new Proxy(window, { get: (target, key) => key === 'location' ? { assign: config.navigate } : Reflect.get(target, key, target) }) : window;
+    for (const [key, value] of Object.entries(config.session || {})) {
+        window.sessionStorage.setItem(key, value);
+    }
     window.localStorage.setItem('SETTING_MARKET_PRICE_COLORS', config.pricing ? '1' : '0');
     for (const [key, value] of Object.entries(config.settings || {})) {
         window.localStorage.setItem(key, value);
@@ -283,6 +307,236 @@ test('current endpoints load all three tables without SSR snapshots', async t =>
         assert.equal(app.document.querySelectorAll('tbody a').length, 120);
         assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[0, 50], [50, 50], [100, 50]]);
     }
+});
+
+test('all standalone pages mount with absolute URLs and nested tabs despite surrounding account and language links', async t => {
+    const tabs = '<aside><a href="https://steamcommunity.com/market/activelistings?l=schinese">简体中文</a></aside><div id="market-tabs"><div><a href="https://steamcommunity.com/market/activelistings/">Продажа</a></div><div><a href="https://steamcommunity.com/market/buyorders">求购</a></div><div><a href="https://steamcommunity.com/market/history?p=1">История</a></div></div><div id="native">Steam data</div><div id="native-pager">Native pager</div>';
+    for (const kind of ['activelistings', 'buyorders', 'history']) {
+        const entries = Array.from({ length: 70 }, (_, i) => kind === 'history' ? historyEvent(i, Date.now() - i * 1000) : entry(String(i + 1)));
+        const app = boot(t, kind, [pagedQuery(kind, entries.slice(0, 50), 70)], pagedService(kind, entries), 'en-US', { html: `<div id="page-wrapper">${tabs}</div><div id="unrelated">Other content</div>` });
+        await waitFor(() => !app.document.querySelector('#see-modern-market [role=status]')?.textContent.startsWith('Loading'));
+        assert.ok(app.document.querySelector('#see-modern-market'));
+        assert.equal(app.document.querySelectorAll('#see-modern-market tbody tr').length, 70);
+        assert.equal(app.document.querySelector('#market-tabs').nextElementSibling.id, 'see-modern-market');
+        assert.equal(app.document.querySelector('#native').hasAttribute('data-see-native-market'), true);
+        assert.equal(app.document.querySelector('#native-pager').hasAttribute('data-see-native-market'), true);
+        assert.equal(app.document.querySelector('#page-wrapper').hasAttribute('data-see-native-market'), false);
+        assert.equal(app.document.querySelector('#unrelated').hasAttribute('data-see-native-market'), false);
+    }
+});
+
+test('standalone pages can mount from named grid columns when the old tab group is absent', async t => {
+    for (const kind of ['activelistings', 'buyorders', 'history']) {
+        const items = [kind === 'history' ? historyEvent('1', Date.now()) : entry('1')];
+        const app = boot(t, kind, [pagedQuery(kind, items)], undefined, 'en-US', { html: `<div id="market-heading">Market</div>${nativeListGrid(kind)}` });
+        await waitFor(() => app.document.querySelectorAll('#see-modern-market tbody tr').length === 1);
+        assert.equal(app.document.querySelectorAll('#see-modern-market tbody tr').length, 1);
+        assert.equal(app.document.querySelector('.new-unreadable-class').hasAttribute('data-see-native-market'), true);
+        assert.equal(app.document.querySelector('#market-heading').hasAttribute('data-see-native-market'), false);
+        assert.equal(app.calls.length, 0);
+    }
+});
+
+test('market home mounts independent sell and buy tables and continues both 15-item SSR previews', async t => {
+    const sell = Array.from({ length: 35 }, (_, i) => entry(String(i + 1)));
+    const buy = Array.from({ length: 80 }, (_, i) => entry(String(i + 101)));
+    const sellSeed = pagedQuery('activelistings', sell.slice(0, 15), sell.length);
+    const buySeed = pagedQuery('buyorders', buy.slice(0, 15), buy.length);
+    sellSeed.queryKey[3] = buySeed.queryKey[3] = 15;
+    let finishBuy;
+    const app = boot(t, '', [sellSeed, buySeed], (url, options) => {
+        const name = url.searchParams.get('q');
+        const [start, count] = JSON.parse(url.searchParams.get('qp'));
+        assert.equal(count, 50);
+        assert.equal(start % 50, 0);
+        const rows = name === 'QueryMyBuyOrders' ? buy : sell;
+        assert.ok(['QueryMyListings', 'QueryMyBuyOrders'].includes(name));
+        const result = response({ data: { eResult: 1, rgItems: rows.slice(start, start + count), cTotal: rows.length } });
+        if (name === 'QueryMyBuyOrders' && start === 0) {
+            return new Promise(resolve => {
+                finishBuy = () => resolve(result);
+            });
+        }
+        return result;
+    }, 'en-US', { html: homeOrdersHTML() });
+    const sellPanel = app.document.querySelector('[data-see-order-kind=activelistings]');
+    const buyPanel = app.document.querySelector('[data-see-order-kind=buyorders]');
+    assert.ok(sellPanel && buyPanel);
+    await waitFor(() => finishBuy && sellPanel.querySelectorAll('tbody tr').length === 35);
+    assert.equal(buyPanel.querySelectorAll('tbody tr').length, 15);
+    finishBuy();
+    await waitFor(() => buyPanel.querySelectorAll('tbody tr').length === 80);
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))[0]), [0, 0, 50]);
+    assert.equal(app.document.querySelectorAll('#see-modern-market').length, 1);
+    assert.equal(app.document.querySelector('#native-sell-panel').hasAttribute('data-see-native-market'), true);
+    assert.equal(app.document.querySelector('#native-buy-panel').hasAttribute('data-see-native-market'), true);
+    assert.equal(app.document.querySelector('#account-summary').hasAttribute('data-see-native-market'), false);
+    assert.equal(app.document.querySelector('#summary').hasAttribute('data-see-native-market'), false);
+    assert.equal(app.document.querySelector('#trending').hasAttribute('data-see-native-market'), false);
+});
+
+test('home searches, selections and native cancellations remain scoped to their own table', async t => {
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1'), entry('2')]), pagedQuery('buyorders', [entry('3', 329, { name: 'BuyNeedle' }), entry('4', 329, { name: 'BuyOther' })])], (url, options) => {
+        assert.equal(url.pathname, '/market/actions');
+        assert.deepEqual(JSON.parse(options.body), { m: 'CancelBuyOrder', mp: ['3'] });
+        return response({ data: 1 });
+    }, 'en-US', { html: homeOrdersHTML(), sessionCookie: false });
+    const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
+    const buy = app.document.querySelector('[data-see-order-kind=buyorders]');
+    panelClick(sell, 'Select All');
+    const input = buy.querySelector('input[type=search]');
+    input.value = 'BuyNeedle';
+    input.dispatchEvent(new app.window.Event('input'));
+    panelClick(buy, 'Select All');
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 2);
+    assert.equal(buy.querySelectorAll('tbody input:checked').length, 1);
+    panelClick(buy, 'Cancel selected');
+    await waitFor(() => buy.querySelector('[role=status]').textContent.includes('Successfully cancelled'));
+    input.value = '';
+    input.dispatchEvent(new app.window.Event('input'));
+    assert.deepEqual([...buy.querySelectorAll('tbody tr')].map(row => row.dataset.id), ['4']);
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 2);
+    assert.match(sell.querySelector('.see-totals').textContent, /Sell listing total/);
+    assert.match(buy.querySelector('.see-totals').textContent, /Buy order commitment/);
+    assert.equal(app.calls.length, 1);
+});
+
+test('home supports late native panels, preserves state on native replacement, and restores the original lists', async t => {
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1')]), pagedQuery('buyorders', [entry('2')])], undefined, 'en-US', { html: '<div id="placeholder">Loading Steam panels</div>' });
+    assert.equal(app.document.querySelector('#see-modern-market'), null);
+    app.document.querySelector('#placeholder').outerHTML = homeOrdersHTML();
+    await waitFor(() => app.document.querySelector('[data-see-order-kind=activelistings]'));
+    const host = app.document.querySelector('#see-modern-market');
+    const sell = host.querySelector('[data-see-order-kind=activelistings]');
+    panelClick(sell, 'Select All');
+    const native = app.document.querySelector('#native-sell-panel');
+    const replacement = native.cloneNode(true);
+    replacement.removeAttribute('data-see-native-market');
+    native.replaceWith(replacement);
+    await waitFor(() => replacement.hasAttribute('data-see-native-market'));
+    assert.equal(app.document.querySelector('#see-modern-market'), host);
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 1);
+    assert.equal(app.calls.length, 0);
+    app.click('Show original Steam list');
+    assert.equal(app.document.querySelector('#see-modern-market'), null);
+    assert.equal(app.document.querySelector('[data-see-native-market]'), null);
+    assert.equal(app.document.querySelector('#trending').textContent, 'Steam trending items and search');
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    assert.equal(app.document.querySelector('#see-modern-market'), null);
+});
+
+test('home reuses pricing settings and cached snapshots while keeping buy-order colors and settings state separate', async t => {
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1', 400, { type: 'Other' })]), pagedQuery('buyorders', [entry('2')])], pricingService(), 'en-US', {
+        html: homeOrdersHTML(), pricing: true, settings: { SETTING_PRICE_OFFSET: -0.01 }
+    });
+    await waitFor(() => pricingDone(app));
+    const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
+    const buy = app.document.querySelector('[data-see-order-kind=buyorders]');
+    assert.equal(sell.querySelector('[data-see-price-rating]').dataset.seePriceRating, 'overpriced');
+    assert.equal(buy.querySelector('[data-see-price-rating]'), null);
+    const reads = app.calls.length;
+    panelClick(sell, 'Select All');
+    panelClick(buy, 'Select All');
+    panelClick(sell, 'Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog tbody tr')?.cells[3].textContent === 'HK$2.99');
+    assert.equal(app.calls.length, reads);
+    assert.equal(app.click('SEE settings').disabled, true);
+    app.click('Close');
+    assert.equal(app.click('SEE settings').disabled, false);
+    assert.ok(app.document.querySelector('.see-settings-dialog').open);
+    assert.equal(buy.querySelectorAll('tbody input:checked').length, 1);
+});
+
+test('home Modify uses Steam directly when present and resumes an off-preview item on the full native list', async t => {
+    let destination;
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1'), entry('9007199254740993123')]), pagedQuery('buyorders', [])], undefined, 'en-US', { html: homeOrdersHTML(), navigate: url => {
+        destination = url;
+    } });
+    const native = nativeModifyButton(app, '1');
+    app.rows()[0].querySelector('button').click();
+    await waitFor(() => native.opened.length === 1);
+    assert.equal(destination, undefined);
+    app.document.querySelector('.native-modify-dialog').remove();
+    app.rows()[1].querySelector('button').click();
+    await waitFor(() => destination);
+    assert.equal(destination, 'https://steamcommunity.com/market/activelistings');
+    const pending = app.window.sessionStorage.getItem('see-market-pending-modify');
+    assert.equal(JSON.parse(pending).id, '9007199254740993123');
+    const full = boot(t, 'activelistings', [pagedQuery('activelistings', [entry('9007199254740993123')])], undefined, 'en-US', { session: { 'see-market-pending-modify': pending } });
+    const opened = nativeModifyButton(full, '9007199254740993123');
+    await waitFor(() => opened.opened.length === 1);
+    assert.equal(full.window.sessionStorage.getItem('see-market-pending-modify'), null);
+    assert.equal(full.document.querySelector('.see-market-dialog'), null);
+    assert.equal(full.calls.length, 0);
+});
+
+test('Modify recognizes the new queryResult pager and ignores stale home navigation requests', async t => {
+    const id = '9007199254740993123';
+    const app = boot(t, 'activelistings', [pagedQuery('activelistings', [entry(id)])], undefined, 'en-US', { session: { 'see-market-pending-modify': JSON.stringify({ id, createdAt: Date.now() - 600000 }) } });
+    assert.equal(app.window.sessionStorage.getItem('see-market-pending-modify'), null);
+    assert.equal(app.document.querySelector('dialog'), null);
+    const pages = [];
+    const pager = { queryResult: { data: { rgItems: [entry('1')] } }, cPerPage: 1, onChangePage: page => {
+        pages.push(page);
+        nativeModifyButton(app, id);
+    } };
+    const unrelated = nativeModifyButton(app, '1', pager);
+    app.rows()[0].querySelector('button').click();
+    await waitFor(() => app.document.querySelector('.native-modify-dialog'));
+    assert.deepEqual(pages, [0]);
+    assert.equal(unrelated.opened.length, 0);
+});
+
+test('replacing a standalone native grid keeps the script state and hides the new native copy', async t => {
+    const app = boot(t, 'activelistings', [pagedQuery('activelistings', [entry('1')])]);
+    app.click('Select All');
+    const host = app.document.querySelector('#see-modern-market');
+    app.document.querySelector('#native').outerHTML = `<div id="replacement">${nativeListGrid('activelistings')}</div>`;
+    await waitFor(() => app.document.querySelector('#replacement').hasAttribute('data-see-native-market'));
+    assert.equal(app.document.querySelector('#see-modern-market'), host);
+    assert.equal(host.hasAttribute('data-see-native-market'), false);
+    assert.equal(host.querySelectorAll('tbody input:checked').length, 1);
+    assert.equal(app.calls.length, 0);
+});
+
+test('home-to-history navigation aborts both home tables and ignores late responses before remounting once', async t => {
+    const buys = Array.from({ length: 70 }, (_, i) => entry(String(i + 1)));
+    const buySeed = pagedQuery('buyorders', buys.slice(0, 15), buys.length);
+    buySeed.queryKey[3] = 15;
+    let pending, oldSignal, held = false;
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1')]), buySeed], (url, options) => {
+        const q = url.searchParams.get('q');
+        if (q === 'QueryMyHistory') {
+            return response({ data: { eResult: 1, rgItems: [historyEvent('1', Date.now())], cTotal: 1 } });
+        }
+        assert.equal(q, 'QueryMyBuyOrders');
+        const [start, count] = JSON.parse(url.searchParams.get('qp'));
+        const result = response({ data: { eResult: 1, rgItems: buys.slice(start, start + count), cTotal: buys.length } });
+        if (!held) {
+            held = true;
+            oldSignal = options.signal;
+            return new Promise(resolve => {
+                pending = () => resolve(result);
+            });
+        }
+        return result;
+    }, 'en-US', { html: homeOrdersHTML() });
+    await waitFor(() => pending);
+    app.document.querySelector('main').innerHTML = navigation;
+    app.window.history.pushState({}, '', '/market/history');
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    await waitFor(() => app.document.querySelector('#see-modern-market tbody a'));
+    assert.ok(oldSignal.aborted);
+    pending();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(app.document.querySelectorAll('#see-modern-market').length, 1);
+    assert.equal(app.document.querySelector('[data-see-order-kind]'), null);
+    app.document.querySelector('main').innerHTML = homeOrdersHTML();
+    app.window.history.pushState({}, '', '/market/');
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    await waitFor(() => app.document.querySelectorAll('[data-see-order-kind=buyorders] tbody tr').length === 70);
+    assert.equal(app.document.querySelectorAll('#see-modern-market').length, 1);
+    assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
 });
 
 test('nonzero SSR pages cannot skip earlier orders and can seed history at their actual offset', async t => {

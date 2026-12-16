@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.13
+// @version            7.8.14
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -1086,6 +1086,7 @@
         const seed = readMarketSeed();
         const walletCurrency = seed.queries.find(q => q.queryKey[0] === 'CurrentUserWalletDetails')?.state.data?.currency_code || null;
         const sourceLocale = document.documentElement.lang || navigator.language || locale;
+        const pendingModifyKey = 'see-market-pending-modify';
         let legacyMonths;
         let view;
         let suppressedPath;
@@ -1385,9 +1386,11 @@
                 try {
                     while (more) {
                         const buy = state.kind === 'buyorders';
-                        const cached = pages.find(page => page.start === offset);
-                        // The current paginated API requires aligned pages of at least 50.
+                        // Use aligned 50-row pages for complete lists; home previews may be smaller.
                         const count = paged || offset === 0 ? 50 : 25;
+                        // Home previews contain 5/10/15 rows, not a complete API page.
+                        // Publish them immediately, but refetch page zero before advancing by 50.
+                        const cached = pages.find(page => page.start === offset && (!page.paged || !page.more || page.items.length >= count));
                         const batch = cached || marketPage(await queryAction(buy ? 'QueryMyBuyOrders' : 'QueryMyListings', [offset, count, buy ? true : { bGetAllData: true, category: 'active' }], state), offset, buy ? 'rgBuyOrders' : 'rgListings');
                         if (state.controller.signal.aborted) {
                             return;
@@ -1465,6 +1468,7 @@
                 state.loading = false;
                 renderOrders(state);
                 checkListingPrices(state);
+                resumeMarketModify(state);
             } catch (error) {
                 showError(state, error, () => loadOrders(state, true));
             }
@@ -2180,12 +2184,35 @@
                         return { button: node, pager };
                     }
                     if (typeof props.onChangePage === 'function' && Number.isSafeInteger(props.cPerPage) && props.cPerPage > 0
-                        && props.query?.data?.rgItems?.some(item => item.listing)) {
+                        && (props.query || props.queryResult)?.data?.rgItems?.some(item => item.listing)) {
                         pager = props;
                     }
                 }
             }
             return { pager };
+        }
+
+        function resumeMarketModify(state) {
+            if (state.kind !== 'activelistings' || state.home || state.item) {
+                return;
+            }
+            try {
+                const pending = JSON.parse(sessionStorage.getItem(pendingModifyKey) || 'null');
+                if (!pending) {
+                    return;
+                }
+                sessionStorage.removeItem(pendingModifyKey);
+                const age = Date.now() - Number(pending.createdAt);
+                if (!Number.isFinite(age) || age < 0 || age > 300000 || typeof pending.id !== 'string') {
+                    return;
+                }
+                const row = state.rows.find(row => row.id === pending.id);
+                if (row) {
+                    modifyOrder(state, row);
+                }
+            } catch {
+                // Unavailable tab storage must not prevent normal list initialization.
+            }
         }
 
         async function modifyOrder(state, row) {
@@ -2204,6 +2231,13 @@
                     if (controls.button) {
                         controls.button.click();
                         state.notice = '';
+                        return;
+                    }
+                    if (state.home && !controls.pager) {
+                        // Home only renders a small native preview. Open the full native list
+                        // before asking Steam to show Modify for an item outside that preview.
+                        sessionStorage.setItem(pendingModifyKey, JSON.stringify({ id: row.id, createdAt: Date.now() }));
+                        unsafeWindow.location.assign(`${location.origin}/market/activelistings`);
                         return;
                     }
                     if (!navigated && !state.item && Number.isSafeInteger(row.nativeOffset) && controls.pager) {
@@ -2832,14 +2866,146 @@
             }
         }
 
+        function marketLinkPath(link) {
+            try {
+                const url = new URL(link.getAttribute('href'), location.href);
+                return url.origin === location.origin ? url.pathname.replace(/\/+$/, '') : null;
+            } catch {
+                return null;
+            }
+        }
+
+        function marketNavigation() {
+            const paths = ['/market/activelistings', '/market/buyorders', '/market/history'];
+            const links = [...document.querySelectorAll('a[href]')].filter(link => !link.closest('.see-modern-market') && paths.includes(marketLinkPath(link)));
+            const candidates = new Set();
+            for (const link of links) {
+                for (let parent = link.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+                    if (paths.every(path => links.some(other => marketLinkPath(other) === path && parent.contains(other)))) {
+                        candidates.add(parent);
+                        break;
+                    }
+                }
+            }
+            // Ignore outer wrappers reached from the language menu or account summary.
+            return [...candidates].find(parent => ![...candidates].some(other => other !== parent && parent.contains(other)));
+        }
+
+        function nativeMarketGrids() {
+            return [...document.querySelectorAll('[style]')].flatMap(node => {
+                if (node.closest('.see-modern-market')) {
+                    return [];
+                }
+                const columns = node.style.getPropertyValue('--grid-columns') || node.style.getPropertyValue('--columns');
+                if (!columns.includes('nameblock-start')) {
+                    return [];
+                }
+                const kind = columns.includes('acted-start') ? 'history'
+                    : columns.includes('bid-start') ? 'buyorders'
+                        : columns.includes('date-start') && columns.includes('modify-start') ? 'activelistings' : null;
+                return kind ? [{ node, kind }] : [];
+            });
+        }
+
+        function homeOrderPanels() {
+            const grids = nativeMarketGrids();
+            const candidates = new Map();
+            for (const link of document.querySelectorAll('a[href]')) {
+                if (link.closest('.see-modern-market')) {
+                    continue;
+                }
+                const kind = marketLinkPath(link)?.match(/^\/market\/(activelistings|buyorders)$/)?.[1];
+                if (!kind) {
+                    continue;
+                }
+                for (let parent = link.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+                    const contained = grids.filter(grid => parent.contains(grid.node));
+                    if (contained.length) {
+                        if (contained.length === 1 && contained[0].kind === kind) {
+                            candidates.set(parent, kind);
+                        }
+                        break;
+                    }
+                }
+            }
+            return [...candidates].filter(([node]) => ![...candidates.keys()].some(other => other !== node && node.contains(other)))
+                .map(([node, kind]) => ({ node, kind }));
+        }
+
+        function attachHomePanels(state, panels = homeOrderPanels()) {
+            panels.forEach(panel => panel.node.setAttribute('data-see-native-market', ''));
+            if (panels.length && panels[0].node.previousElementSibling !== state.host) {
+                panels[0].node.before(state.host);
+            }
+        }
+
+        function attachMarketList(state) {
+            const navigation = marketNavigation();
+            if (navigation) {
+                if (navigation.nextElementSibling !== state.host) {
+                    navigation.after(state.host);
+                }
+                for (let sibling = state.host.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+                    sibling.setAttribute('data-see-native-market', '');
+                }
+            } else {
+                const grid = nativeMarketGrids().find(grid => grid.kind === state.kind)?.node;
+                if (grid) {
+                    grid.setAttribute('data-see-native-market', '');
+                    if (grid.previousElementSibling !== state.host) {
+                        grid.before(state.host);
+                    }
+                }
+            }
+        }
+
+        function mountHomePage(path) {
+            const panels = homeOrderPanels();
+            if (!panels.length) {
+                return;
+            }
+            const host = element('section', null, 'see-modern-market');
+            host.id = 'see-modern-market';
+            const state = { path, host, home: true, controller: new AbortController(), ownStates: [] };
+            view = state;
+            const title = element('div', null, 'see-toolbar');
+            title.append(element('strong', 'Steam-Economy-Enhancer-Upgraded'));
+            button(t('Show original Steam list'), () => {
+                suppressedPath = path;
+                cleanup();
+            }, title);
+            host.append(title);
+            attachHomePanels(state, panels);
+            for (const kind of ['activelistings', 'buyorders']) {
+                const section = element('section');
+                section.dataset.seeOrderKind = kind;
+                const heading = element('h3');
+                const link = element('a', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders'));
+                link.href = `/market/${kind}`;
+                heading.append(link);
+                section.append(heading);
+                host.append(section);
+                const own = { host: section, kind, home: true, controller: state.controller, rows: [], selected: new Set(), loading: false, busy: false };
+                own.status = element('div', '', 'see-status');
+                own.status.setAttribute('role', 'status');
+                state.ownStates.push(own);
+                ordersUI(own);
+                section.append(own.status);
+            }
+        }
+
         function mount() {
             ensureMarketSettings();
             const path = location.pathname.replace(/\/+$/, '');
             const kind = path.match(/^\/market\/(activelistings|buyorders|history)$/)?.[1];
             if (view?.path === path && view.host.isConnected) {
-                if (view.item) {
+                if (view.home) {
+                    attachHomePanels(view);
+                } else if (view.item) {
                     refreshItemBook(view);
                     attachItemTables(view);
+                } else {
+                    attachMarketList(view);
                 }
                 return;
             }
@@ -2849,22 +3015,29 @@
                 mountItemPage(path, Number(itemPath[1]), decodeURIComponent(itemPath[2]));
                 return;
             }
+            if (path === '/market' && suppressedPath !== path) {
+                mountHomePage(path);
+                return;
+            }
             if (!kind || suppressedPath === path) {
                 return;
             }
-            // Semantic links survive Steam's changing CSS-module hashes and translated labels.
-            const navigation = Array.from(document.querySelectorAll('a[href="activelistings"], a[href="/market/activelistings"], a[href$="/market/activelistings/"]'))
-                .map(link => link.parentElement)
-                .find(parent => parent.querySelector('a[href="history"], a[href="/market/history"], a[href$="/market/history/"]'));
-            if (!navigation) {
+            const navigation = marketNavigation();
+            const grid = nativeMarketGrids().find(grid => grid.kind === kind)?.node;
+            if (!navigation && !grid) {
                 return;
             }
             const host = element('section', null, 'see-modern-market');
             host.id = 'see-modern-market';
-            for (let sibling = navigation.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
-                sibling.setAttribute('data-see-native-market', '');
+            if (navigation) {
+                for (let sibling = navigation.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+                    sibling.setAttribute('data-see-native-market', '');
+                }
+                navigation.after(host);
+            } else {
+                grid.setAttribute('data-see-native-market', '');
+                grid.before(host);
             }
-            navigation.after(host);
             const state = { host, path, kind, controller: new AbortController(), rows: [], selected: new Set(), loading: false, busy: false };
             view = state;
             const title = element('div', null, 'see-toolbar');
