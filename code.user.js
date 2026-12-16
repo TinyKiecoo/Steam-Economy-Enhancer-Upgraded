@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.12
+// @version            7.8.14
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -338,9 +338,9 @@
                 '修改选中挂单的价格',
                 'Изменение цен выбранных лотов'
             ],
-            'Use the lowest sell price within your configured minimum and maximum. Prices include fees. Previously checked prices are reused; use Refresh prices for a new snapshot. All selected items, including filtered-out items, appear here.': [
-                '按设置的最低价与最高价范围内的市场最低卖价重新定价，价格包含手续费。复用本页已检查的行情；点击“刷新价格”可获取新行情。这里列出全部已选物品，包括被筛选条件隐藏的物品。',
-                'Используется минимальная цена продажи в заданных пределах с учётом комиссий. Уже проверенные цены используются повторно; для нового снимка нажмите «Обновить цены». Здесь показаны все выбранные предметы, включая скрытые фильтром.'
+            'Use the pricing algorithm and offset from SEE settings, within your minimum and maximum. Prices include fees. Colors use the calculated price before the offset. Cached prices are reused; use Refresh prices for fresh data. All selected items, including filtered-out items, appear here.': [
+                '按 SEE 设置中的定价算法和价格偏移重新定价，并遵守最低价与最高价。价格包含手续费。标色使用未加偏移的计算价格。复用已检查的行情；点击“刷新价格”可获取新行情。这里列出全部已选物品，包括被筛选条件隐藏的物品。',
+                'Используются алгоритм и смещение цены из настроек SEE в заданных пределах с учётом комиссий. Цвета сравниваются с расчётной ценой до смещения. Данные используются повторно; для новых нажмите «Обновить цены». Здесь показаны все выбранные предметы, включая скрытые фильтром.'
             ],
             'Preparing prices and fee rules…': [
                 '正在准备价格和手续费规则…',
@@ -354,9 +354,9 @@
                 '当前卖价',
                 'Текущая цена'
             ],
-            'Lowest ask': [
-                '最低卖价',
-                'Минимальная цена'
+            'Calculated price': [
+                '计算价格',
+                'Расчётная цена'
             ],
             'New ask': [
                 '新卖价',
@@ -466,9 +466,9 @@
                 '重新上架选中物品',
                 'Изменить цены выбранных'
             ],
-            'Reprice selected listings to the current lowest sell price': [
-                '将选中挂单改为当前市场最低卖价',
-                'Изменить цены выбранных лотов на текущую минимальную цену продажи'
+            'Reprice selected listings using your pricing algorithm and offset': [
+                '按设置的定价算法和价格偏移修改选中挂单',
+                'Изменить цены выбранных лотов с учётом алгоритма и смещения из настроек'
             ],
             'Select All': [
                 '全选',
@@ -1027,8 +1027,8 @@
     //#region Market reference pricing
     // Based on upstream's unoffset market price calculation (Nuklon/SEE v7.3.2).
     // Apply user limits after the buy-price floor, so it cannot bypass the maximum.
-    // Prices in history are cents; fee conversion is supplied by the caller.
-    function calculateMarketReference(history, book, settings, beforeFees, now = Date.now()) {
+    // Prices in history are cents; fee conversion and an optional adjustment are supplied by the caller.
+    function calculateMarketReference(history, book, settings, beforeFees, now = Date.now(), adjustPrice = price => price) {
         let value = 0;
         let volume = 0;
         for (const [date, price, quantity] of history || []) {
@@ -1038,7 +1038,7 @@
             }
         }
         const historyPrice = volume ? beforeFees(Math.floor(value / volume)) : 0;
-        let listingPrice = book?.amtMinSellOrder == null ? 0 : beforeFees(book.amtMinSellOrder);
+        let listingPrice = Number(book?.amtMinSellOrder) > 0 ? beforeFees(book.amtMinSellOrder) : 0;
         const levels = book?.rgCompactSellOrders || [];
         if (settings.ignoreLowest && levels.length >= 4) {
             const secondPrice = beforeFees(levels[2]);
@@ -1055,7 +1055,8 @@
                 listingPrice = secondPrice;
             }
         }
-        const buyPrice = book ? beforeFees(book.amtMaxBuyOrder) : 0;
+        // Native books use zero for no buy orders; do not turn that into the wallet minimum.
+        const buyPrice = Number(book?.amtMaxBuyOrder) > 0 ? beforeFees(book.amtMaxBuyOrder) : -2;
         let calculated;
         if (settings.algorithm === 3 && buyPrice !== -2) {
             calculated = buyPrice;
@@ -1064,11 +1065,16 @@
         } else {
             calculated = historyPrice;
         }
-        if (calculated === 0) {
+        const fallback = calculated === 0;
+        if (fallback) {
             calculated = settings.maximum;
         }
         if (settings.algorithm !== 4 && buyPrice > calculated) {
             calculated = buyPrice;
+        }
+        // Apply an optional offset before limits, preserving the no-data maximum-price fallback.
+        if (!fallback) {
+            calculated = adjustPrice(calculated);
         }
         return Math.min(Math.max(calculated, settings.minimum), settings.maximum);
     }
@@ -1080,6 +1086,7 @@
         const seed = readMarketSeed();
         const walletCurrency = seed.queries.find(q => q.queryKey[0] === 'CurrentUserWalletDetails')?.state.data?.currency_code || null;
         const sourceLocale = document.documentElement.lang || navigator.language || locale;
+        const pendingModifyKey = 'see-market-pending-modify';
         let legacyMonths;
         let view;
         let suppressedPath;
@@ -1379,9 +1386,11 @@
                 try {
                     while (more) {
                         const buy = state.kind === 'buyorders';
-                        const cached = pages.find(page => page.start === offset);
-                        // The current paginated API requires aligned pages of at least 50.
+                        // Use aligned 50-row pages for complete lists; home previews may be smaller.
                         const count = paged || offset === 0 ? 50 : 25;
+                        // Home previews contain 5/10/15 rows, not a complete API page.
+                        // Publish them immediately, but refetch page zero before advancing by 50.
+                        const cached = pages.find(page => page.start === offset && (!page.paged || !page.more || page.items.length >= count));
                         const batch = cached || marketPage(await queryAction(buy ? 'QueryMyBuyOrders' : 'QueryMyListings', [offset, count, buy ? true : { bGetAllData: true, category: 'active' }], state), offset, buy ? 'rgBuyOrders' : 'rgListings');
                         if (state.controller.signal.aborted) {
                             return;
@@ -1459,6 +1468,7 @@
                 state.loading = false;
                 renderOrders(state);
                 checkListingPrices(state);
+                resumeMarketModify(state);
             } catch (error) {
                 showError(state, error, () => loadOrders(state, true));
             }
@@ -1651,13 +1661,28 @@
             return high && low.price <= high.price ? { minimum: low.seller, maximum: high.seller } : null;
         }
 
-        function boundedQuote(row, ask, fees, wallet) {
+        function calculatedListingQuote(row, snapshot, applyOffset = false) {
+            const { wallet, fees, history, book, algorithm } = snapshot;
             const limits = listingLimits(row, fees, wallet);
-            if (!limits || !Number.isSafeInteger(ask) || ask <= 0) {
+            const offset = applyOffset ? Math.round(pricingSetting('SETTING_PRICE_OFFSET', 0) * 100) : 0;
+            if (!limits || !Number.isSafeInteger(offset)) {
                 return null;
             }
-            const seller = quoteAtAsk(ask, fees, wallet)?.seller ?? 1;
-            return listingQuote(Math.min(Math.max(seller, limits.minimum), limits.maximum), fees, wallet);
+            const beforeFees = price => quoteAtAsk(Math.round(Number(price)), fees, wallet)?.seller ?? 1;
+            const seller = calculateMarketReference(history, book, {
+                algorithm,
+                hours: pricingSetting('SETTING_PRICE_HISTORY_HOURS', 12),
+                ignoreLowest: pricingSetting('SETTING_PRICE_IGNORE_LOWEST_Q', 1) === 1,
+                ...limits
+            }, beforeFees, Date.now(), seller => {
+                if (!offset) {
+                    return seller;
+                }
+                // The offset is in buyer-paid currency units, not seller proceeds.
+                const ask = Math.min(listingQuote(seller, fees, wallet).price + offset, listingQuote(limits.maximum, fees, wallet).price);
+                return ask > 0 ? quoteAtAsk(ask, fees, wallet)?.seller ?? 0 : 0;
+            });
+            return listingQuote(seller, fees, wallet);
         }
 
         function cachedPricingData(state, key, load) {
@@ -1683,16 +1708,37 @@
 
         async function pricingSnapshot(state, identity) {
             const { appid, name, currency, key } = identity;
+            const algorithm = pricingSetting('SETTING_PRICE_ALGORITHM', 1);
             const wallet = (await cachedPricingData(state, 'wallet', signal => loadPricingWallet(state, signal))).value;
             if (Number(wallet.wallet_currency) !== currency) {
                 throw new Error(t('Order book currency does not match the listing.'));
             }
             const fees = (await cachedPricingData(state, `fees:${appid}:${currency}`, signal => loadFeeRules(state, appid, currency, signal))).value;
-            const result = await cachedPricingData(state, `book:${key}`, signal => loadOrderBook(state, appid, name, signal));
-            if (Number(result.value.eCurrency) !== currency) {
-                throw new Error(t('Order book currency does not match the listing.'));
+            const timestamps = [];
+            let book = null;
+            if (algorithm !== 4) {
+                const result = await cachedPricingData(state, `book:${key}`, signal => loadOrderBook(state, appid, name, signal));
+                if (Number(result.value.eCurrency) !== currency) {
+                    throw new Error(t('Order book currency does not match the listing.'));
+                }
+                book = result.value;
+                timestamps.push(result.checkedAt);
             }
-            return { wallet, fees, book: result.value, checkedAt: result.checkedAt };
+            let history = [];
+            if (algorithm === 1 || algorithm === 4) {
+                const params = new URLSearchParams({ appid, market_hash_name: name });
+                const result = await cachedPricingData(state, `history:${key}`, signal => jsonRequest(`/market/pricehistory/?${params}`, state, { signal }));
+                const response = result.value;
+                if (!response.success || !Array.isArray(response.prices)) {
+                    throw new Error(t('Steam price history is unavailable.'));
+                }
+                history = response.prices.map(([date, price, count]) => [date, Number(price) * 100, Number.parseInt(count, 10)]);
+                if (history.some(([date, price, count]) => !Number.isFinite(new Date(date).getTime()) || !Number.isFinite(price) || !Number.isFinite(count) || price < 0 || count < 0)) {
+                    throw new Error(t('Steam price history is unavailable.'));
+                }
+                timestamps.push(result.checkedAt);
+            }
+            return { wallet, fees, book, history, algorithm, checkedAt: Math.min(...timestamps) };
         }
 
         function priceRating(row) {
@@ -1797,38 +1843,18 @@
                     state.pricingNotice = t('Checking prices: {p0} / {p1}', { p0: completed, p1: groups.size });
                     publish();
                     try {
-                        const { wallet, fees, book } = await pricingSnapshot(state, group);
+                        const snapshot = await pricingSnapshot(state, group);
                         signal.throwIfAborted();
-                        const algorithm = pricingSetting('SETTING_PRICE_ALGORITHM', 1);
-                        let history = [];
-                        if (algorithm === 1 || algorithm === 4) {
-                            const params = new URLSearchParams({ appid: group.appid, market_hash_name: group.name });
-                            const response = (await cachedPricingData(state, `history:${group.key}`, signal => jsonRequest(`/market/pricehistory/?${params}`, state, { signal }))).value;
-                            if (!response.success || !Array.isArray(response.prices)) {
-                                throw new Error(t('Steam price history is unavailable.'));
-                            }
-                            history = response.prices.map(([date, price, count]) => [date, Number(price) * 100, Number.parseInt(count, 10)]);
-                            if (history.some(([date, price, count]) => !Number.isFinite(new Date(date).getTime()) || !Number.isFinite(price) || !Number.isFinite(count) || price < 0 || count < 0)) {
-                                throw new Error(t('Steam price history is unavailable.'));
-                            }
-                        }
-                        const beforeFees = price => quoteAtAsk(Math.round(Number(price)), fees, wallet)?.seller ?? 1;
                         for (const row of group.rows) {
-                            const limits = listingLimits(row, fees, wallet);
-                            if (!limits) {
+                            const quote = calculatedListingQuote(row, snapshot);
+                            if (!quote) {
                                 throw new Error(t('No valid price within configured limits; skipped'));
                             }
-                            const seller = calculateMarketReference(history, book, {
-                                algorithm,
-                                hours: pricingSetting('SETTING_PRICE_HISTORY_HOURS', 12),
-                                ignoreLowest: pricingSetting('SETTING_PRICE_IGNORE_LOWEST_Q', 1) === 1,
-                                ...limits
-                            }, beforeFees);
                             signal.throwIfAborted();
                             if (state.priceRun !== run) {
                                 return;
                             }
-                            row.referencePrice = listingQuote(seller, fees, wallet).price;
+                            row.referencePrice = quote.price;
                             checked.add(row);
                             dirty.add(row);
                         }
@@ -2003,12 +2029,12 @@
             const controller = new AbortController();
             const dialog = element('dialog', null, 'see-market-dialog see-reprice-dialog');
             dialog.append(element('h3', t('Reprice selected listings')));
-            dialog.append(element('p', t('Use the lowest sell price within your configured minimum and maximum. Prices include fees. Previously checked prices are reused; use Refresh prices for a new snapshot. All selected items, including filtered-out items, appear here.')));
+            dialog.append(element('p', t('Use the pricing algorithm and offset from SEE settings, within your minimum and maximum. Prices include fees. Colors use the calculated price before the offset. Cached prices are reused; use Refresh prices for fresh data. All selected items, including filtered-out items, appear here.')));
             const message = element('p', '', 'see-status');
             dialog.append(message);
             const preview = makeTable({ host: dialog });
             const header = preview.createTHead().insertRow();
-            [t('Item'), t('Current ask'), t('Lowest ask'), t('New ask'), t('You receive'), t('Status')].forEach(text => header.append(element('th', text)));
+            [t('Item'), t('Current ask'), t('Calculated price'), t('New ask'), t('You receive'), t('Status')].forEach(text => header.append(element('th', text)));
             const body = preview.createTBody();
             const controls = element('div', null, 'see-toolbar');
             dialog.append(controls);
@@ -2091,6 +2117,7 @@
                         const identity = priceIdentity(row);
                         values?.delete(`fees:${identity.appid}:${identity.currency}`);
                         values?.delete(`book:${identity.key}`);
+                        values?.delete(`history:${identity.key}`);
                     }
                 }
                 try {
@@ -2106,15 +2133,16 @@
                         if (!identity.appid || !identity.name || !identity.currency) {
                             throw new Error(t('Cannot determine the item identity or matching wallet currency.'));
                         }
-                        const { wallet, fees, book, checkedAt } = await pricingSnapshot(state, identity);
+                        const snapshot = await pricingSnapshot(state, identity);
+                        const { wallet, fees, checkedAt } = snapshot;
                         controller.signal.throwIfAborted();
                         state.controller.signal.throwIfAborted();
                         timestamps.push(checkedAt);
-                        const ask = Number(book.amtMinSellOrder);
-                        const quote = boundedQuote(row, ask, fees, wallet);
+                        const reference = calculatedListingQuote(row, snapshot);
+                        const quote = calculatedListingQuote(row, snapshot, true);
                         const tr = body.insertRow();
                         const status = element('td', row.pendingConfirmation ? t('Pending confirmation; skipped') : !quote ? t('No valid price within configured limits; skipped') : quote.seller === row.seller ? t('Unchanged; skipped') : t('Ready'));
-                        tr.append(element('td', row.name), element('td', row.priceText), element('td', ask > 0 ? money(ask, identity.currency) : '—'), element('td', quote ? money(quote.price, identity.currency) : '—'), element('td', quote ? money(quote.seller, identity.currency) : '—'), status);
+                        tr.append(element('td', row.name), element('td', row.priceText), element('td', reference ? money(reference.price, identity.currency) : '—'), element('td', quote ? money(quote.price, identity.currency) : '—'), element('td', quote ? money(quote.seller, identity.currency) : '—'), status);
                         if (quote && !row.pendingConfirmation && quote.seller !== row.seller) {
                             prepared.push({ row, quote, fees, wallet, status });
                         }
@@ -2156,12 +2184,35 @@
                         return { button: node, pager };
                     }
                     if (typeof props.onChangePage === 'function' && Number.isSafeInteger(props.cPerPage) && props.cPerPage > 0
-                        && props.query?.data?.rgItems?.some(item => item.listing)) {
+                        && (props.query || props.queryResult)?.data?.rgItems?.some(item => item.listing)) {
                         pager = props;
                     }
                 }
             }
             return { pager };
+        }
+
+        function resumeMarketModify(state) {
+            if (state.kind !== 'activelistings' || state.home || state.item) {
+                return;
+            }
+            try {
+                const pending = JSON.parse(sessionStorage.getItem(pendingModifyKey) || 'null');
+                if (!pending) {
+                    return;
+                }
+                sessionStorage.removeItem(pendingModifyKey);
+                const age = Date.now() - Number(pending.createdAt);
+                if (!Number.isFinite(age) || age < 0 || age > 300000 || typeof pending.id !== 'string') {
+                    return;
+                }
+                const row = state.rows.find(row => row.id === pending.id);
+                if (row) {
+                    modifyOrder(state, row);
+                }
+            } catch {
+                // Unavailable tab storage must not prevent normal list initialization.
+            }
         }
 
         async function modifyOrder(state, row) {
@@ -2180,6 +2231,13 @@
                     if (controls.button) {
                         controls.button.click();
                         state.notice = '';
+                        return;
+                    }
+                    if (state.home && !controls.pager) {
+                        // Home only renders a small native preview. Open the full native list
+                        // before asking Steam to show Modify for an item outside that preview.
+                        sessionStorage.setItem(pendingModifyKey, JSON.stringify({ id: row.id, createdAt: Date.now() }));
+                        unsafeWindow.location.assign(`${location.origin}/market/activelistings`);
                         return;
                     }
                     if (!navigated && !state.item && Number.isSafeInteger(row.nativeOffset) && controls.pager) {
@@ -2210,7 +2268,7 @@
             state.remove = button(state.kind === 'buyorders' ? t('Cancel selected') : t('Remove selected'), () => removeOrders(state, state.rows.filter(row => state.selected.has(row.id))), toolbar);
             if (state.kind !== 'buyorders') {
                 state.reprice = button(t('Reprice selected'), () => repriceOrders(state), toolbar);
-                state.reprice.title = t('Reprice selected listings to the current lowest sell price');
+                state.reprice.title = t('Reprice selected listings using your pricing algorithm and offset');
                 state.selectOverpriced = button(t('Select overpriced'), () => {
                     matches(state).filter(row => priceRating(row) === 'overpriced').forEach(row => state.selected.add(row.id));
                     renderOrders(state);
@@ -2808,14 +2866,146 @@
             }
         }
 
+        function marketLinkPath(link) {
+            try {
+                const url = new URL(link.getAttribute('href'), location.href);
+                return url.origin === location.origin ? url.pathname.replace(/\/+$/, '') : null;
+            } catch {
+                return null;
+            }
+        }
+
+        function marketNavigation() {
+            const paths = ['/market/activelistings', '/market/buyorders', '/market/history'];
+            const links = [...document.querySelectorAll('a[href]')].filter(link => !link.closest('.see-modern-market') && paths.includes(marketLinkPath(link)));
+            const candidates = new Set();
+            for (const link of links) {
+                for (let parent = link.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+                    if (paths.every(path => links.some(other => marketLinkPath(other) === path && parent.contains(other)))) {
+                        candidates.add(parent);
+                        break;
+                    }
+                }
+            }
+            // Ignore outer wrappers reached from the language menu or account summary.
+            return [...candidates].find(parent => ![...candidates].some(other => other !== parent && parent.contains(other)));
+        }
+
+        function nativeMarketGrids() {
+            return [...document.querySelectorAll('[style]')].flatMap(node => {
+                if (node.closest('.see-modern-market')) {
+                    return [];
+                }
+                const columns = node.style.getPropertyValue('--grid-columns') || node.style.getPropertyValue('--columns');
+                if (!columns.includes('nameblock-start')) {
+                    return [];
+                }
+                const kind = columns.includes('acted-start') ? 'history'
+                    : columns.includes('bid-start') ? 'buyorders'
+                        : columns.includes('date-start') && columns.includes('modify-start') ? 'activelistings' : null;
+                return kind ? [{ node, kind }] : [];
+            });
+        }
+
+        function homeOrderPanels() {
+            const grids = nativeMarketGrids();
+            const candidates = new Map();
+            for (const link of document.querySelectorAll('a[href]')) {
+                if (link.closest('.see-modern-market')) {
+                    continue;
+                }
+                const kind = marketLinkPath(link)?.match(/^\/market\/(activelistings|buyorders)$/)?.[1];
+                if (!kind) {
+                    continue;
+                }
+                for (let parent = link.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+                    const contained = grids.filter(grid => parent.contains(grid.node));
+                    if (contained.length) {
+                        if (contained.length === 1 && contained[0].kind === kind) {
+                            candidates.set(parent, kind);
+                        }
+                        break;
+                    }
+                }
+            }
+            return [...candidates].filter(([node]) => ![...candidates.keys()].some(other => other !== node && node.contains(other)))
+                .map(([node, kind]) => ({ node, kind }));
+        }
+
+        function attachHomePanels(state, panels = homeOrderPanels()) {
+            panels.forEach(panel => panel.node.setAttribute('data-see-native-market', ''));
+            if (panels.length && panels[0].node.previousElementSibling !== state.host) {
+                panels[0].node.before(state.host);
+            }
+        }
+
+        function attachMarketList(state) {
+            const navigation = marketNavigation();
+            if (navigation) {
+                if (navigation.nextElementSibling !== state.host) {
+                    navigation.after(state.host);
+                }
+                for (let sibling = state.host.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+                    sibling.setAttribute('data-see-native-market', '');
+                }
+            } else {
+                const grid = nativeMarketGrids().find(grid => grid.kind === state.kind)?.node;
+                if (grid) {
+                    grid.setAttribute('data-see-native-market', '');
+                    if (grid.previousElementSibling !== state.host) {
+                        grid.before(state.host);
+                    }
+                }
+            }
+        }
+
+        function mountHomePage(path) {
+            const panels = homeOrderPanels();
+            if (!panels.length) {
+                return;
+            }
+            const host = element('section', null, 'see-modern-market');
+            host.id = 'see-modern-market';
+            const state = { path, host, home: true, controller: new AbortController(), ownStates: [] };
+            view = state;
+            const title = element('div', null, 'see-toolbar');
+            title.append(element('strong', 'Steam-Economy-Enhancer-Upgraded'));
+            button(t('Show original Steam list'), () => {
+                suppressedPath = path;
+                cleanup();
+            }, title);
+            host.append(title);
+            attachHomePanels(state, panels);
+            for (const kind of ['activelistings', 'buyorders']) {
+                const section = element('section');
+                section.dataset.seeOrderKind = kind;
+                const heading = element('h3');
+                const link = element('a', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders'));
+                link.href = `/market/${kind}`;
+                heading.append(link);
+                section.append(heading);
+                host.append(section);
+                const own = { host: section, kind, home: true, controller: state.controller, rows: [], selected: new Set(), loading: false, busy: false };
+                own.status = element('div', '', 'see-status');
+                own.status.setAttribute('role', 'status');
+                state.ownStates.push(own);
+                ordersUI(own);
+                section.append(own.status);
+            }
+        }
+
         function mount() {
             ensureMarketSettings();
             const path = location.pathname.replace(/\/+$/, '');
             const kind = path.match(/^\/market\/(activelistings|buyorders|history)$/)?.[1];
             if (view?.path === path && view.host.isConnected) {
-                if (view.item) {
+                if (view.home) {
+                    attachHomePanels(view);
+                } else if (view.item) {
                     refreshItemBook(view);
                     attachItemTables(view);
+                } else {
+                    attachMarketList(view);
                 }
                 return;
             }
@@ -2825,22 +3015,29 @@
                 mountItemPage(path, Number(itemPath[1]), decodeURIComponent(itemPath[2]));
                 return;
             }
+            if (path === '/market' && suppressedPath !== path) {
+                mountHomePage(path);
+                return;
+            }
             if (!kind || suppressedPath === path) {
                 return;
             }
-            // Semantic links survive Steam's changing CSS-module hashes and translated labels.
-            const navigation = Array.from(document.querySelectorAll('a[href="activelistings"], a[href="/market/activelistings"], a[href$="/market/activelistings/"]'))
-                .map(link => link.parentElement)
-                .find(parent => parent.querySelector('a[href="history"], a[href="/market/history"], a[href$="/market/history/"]'));
-            if (!navigation) {
+            const navigation = marketNavigation();
+            const grid = nativeMarketGrids().find(grid => grid.kind === kind)?.node;
+            if (!navigation && !grid) {
                 return;
             }
             const host = element('section', null, 'see-modern-market');
             host.id = 'see-modern-market';
-            for (let sibling = navigation.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
-                sibling.setAttribute('data-see-native-market', '');
+            if (navigation) {
+                for (let sibling = navigation.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+                    sibling.setAttribute('data-see-native-market', '');
+                }
+                navigation.after(host);
+            } else {
+                grid.setAttribute('data-see-native-market', '');
+                grid.before(host);
             }
-            navigation.after(host);
             const state = { host, path, kind, controller: new AbortController(), rows: [], selected: new Set(), loading: false, busy: false };
             view = state;
             const title = element('div', null, 'see-toolbar');

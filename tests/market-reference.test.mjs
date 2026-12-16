@@ -30,6 +30,19 @@ test('all four upstream algorithms retain their history, listing and buy-order p
     assert.equal(reference(history, book(), { algorithm: 3 }), 100);
     assert.equal(reference(history, book(700, 600), { algorithm: 4 }), 400);
     assert.equal(reference(history, book(200, -2), { algorithm: 3 }), 200);
+    assert.equal(reference(history, book(200, 0), { algorithm: 3 }, price => price > 0 ? price : 1), 200);
+    assert.equal(reference(history, { ...book(), amtMaxBuyOrder: null }, { algorithm: 3 }), 200);
+});
+
+test('adjustments apply after algorithm selection but before bounds, without offsetting the no-data fallback', () => {
+    const adjusted = (prices, orders, overrides, offset) => calculate(prices, orders, { ...settings, ...overrides }, price => price, now, price => price + offset);
+    assert.equal(adjusted(history, book(), { algorithm: 1 }, -1), 399);
+    assert.equal(adjusted(history, book(), { algorithm: 2 }, -1), 199);
+    assert.equal(adjusted(history, book(), { algorithm: 3 }, -1), 99);
+    assert.equal(adjusted(history, book(), { algorithm: 4 }, -1), 399);
+    assert.equal(adjusted([], book(800, 0), { algorithm: 2, maximum: 500 }, -401), 399);
+    assert.equal(adjusted([], book(100, 0), { algorithm: 2, minimum: 200 }, 300), 400);
+    assert.equal(adjusted([], { amtMinSellOrder: 0, amtMaxBuyOrder: 0 }, { algorithm: 2 }, -1), 1000);
 });
 
 test('all six upstream low-quantity boundaries use per-level quantities and respect the setting', () => {
