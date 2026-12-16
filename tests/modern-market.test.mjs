@@ -38,7 +38,7 @@ function entry(id, price = 329, options = {}) {
             currencyid: '2029',
             asset: { amount: '1' }
         },
-        order: { buy_orderid: id, wallet_currency: 29, price, quantity_remaining: String(options.quantity || 1) },
+        order: { buy_orderid: id, wallet_currency: 29, price, quantity: String(options.total ?? options.quantity ?? 1), quantity_remaining: String(options.quantity ?? 1) },
         description: {
             appid: 753,
             name: options.name || `Item ${id}`,
@@ -65,9 +65,9 @@ function query(kind, entries, more = false) {
     };
 }
 
-function pagedQuery(kind, entries, total = entries.length, page = 0) {
+function pagedQuery(kind, entries, total = entries.length, page = 0, count = 50) {
     return {
-        queryKey: [kind === 'activelistings' ? 'listings' : kind, kind === 'buyorders' ? { bCountOnly: false } : kind === 'history' ? null : { category: 'active', bGetAllData: true }, page, 50],
+        queryKey: [kind === 'activelistings' ? 'listings' : kind, kind === 'buyorders' ? { bCountOnly: false } : kind === 'history' ? null : { category: 'active', bGetAllData: true }, page, count],
         state: { data: { eResult: 1, rgItems: entries, cTotal: total } }
     };
 }
@@ -79,8 +79,9 @@ function pagedService(kind, entries) {
         assert.equal(options.headers['x-valve-request-type'], 'queryAction');
         assert.notEqual(options.method, 'POST');
         const [start, count, filter] = JSON.parse(url.searchParams.get('qp'));
-        assert.equal(count, 50);
-        assert.equal(start % 50, 0);
+        const pageSize = kind === 'history' ? 100 : 50;
+        assert.equal(count, pageSize);
+        assert.equal(start % pageSize, 0);
         if (kind === 'buyorders') {
             assert.equal(filter, true);
         } else if (kind === 'activelistings') {
@@ -97,7 +98,7 @@ function legacyRow(id, name = `Item ${id}`, options = {}) {
         <span class="market_listing_item_name"><a class="market_listing_item_name_link" href="/market/listings/753/123-${id}">${name}</a></span>
         <span class="market_listing_game_name">Steam Trading Card</span>
         <span class="market_listing_price">${options.buy ? '<span class="market_listing_inline_buyorder_qty">99 @</span>' : ''}${options.price || 'HK$ 3.29'}</span>
-        ${options.buy ? '<span class="market_listing_buyorder_qty">99</span>' : ''}
+        ${options.buy ? `<span class="market_listing_buyorder_qty">${options.quantity ?? 99}</span>` : ''}
         <span class="market_listing_listed_date can_combine">19 Nov</span>
         <span class="market_listing_listed_date can_combine">20 Nov</span>
         <span class="market_listing_gainorloss">+</span></div>`;
@@ -118,20 +119,34 @@ function historyEvent(id, time, name = `History item ${id}`) {
     };
 }
 
-function historyService(events, firstCount = 50) {
+function gameItem(id, appid, feeApp) {
+    const item = entry(String(id));
+    Object.assign(item.description, { appid, tags: [], ...(feeApp ? { market_fee_app: feeApp } : {}) });
+    return item;
+}
+
+function appQuery(appid, name) {
+    return { queryKey: ['StoreItem', `app_${appid}`, 'default_info'], state: { data: { appid, name } } };
+}
+
+function appResponse(names) {
+    return response({ response: { store_items: Object.entries(names).map(([appid, name]) => ({ appid: Number(appid), name, success: 1 })) } });
+}
+
+function historyService(events, firstCount = 100) {
     return url => {
         assert.equal(url.pathname, '/market/actions');
         assert.equal(url.searchParams.get('q'), 'QueryMyHistory');
         const [start, count] = JSON.parse(url.searchParams.get('qp'));
-        assert.equal(count, start === 0 ? 50 : 25);
+        assert.equal(count, start === 0 ? 100 : 25);
         const end = start + (start === 0 ? firstCount : 25);
         return response({ data: { eResult: 1, rgEvents: events.slice(start, end), bMore: end < events.length } });
     };
 }
 
 async function searchHistory(app, { name = '', from = '', to = '' } = {}) {
-    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item name"]').disabled);
-    for (const [label, value] of [['Search history by item name', name], ['From date', from], ['To date', to]]) {
+    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
+    for (const [label, value] of [['Search history by item or game name', name], ['From date', from], ['To date', to]]) {
         app.document.querySelector(`[aria-label="${label}"]`).value = value;
     }
     app.click('Start search');
@@ -150,11 +165,13 @@ async function waitFor(check, attempts = 200) {
 }
 
 function boot(t, kind = 'activelistings', queries = [], handler = () => assert.fail('Unexpected request'), language = 'en-US', config = {}) {
-    const dom = new JSDOM(`<!doctype html><html lang="${language}"><head></head><body><main>${config.html ?? navigation}</main></body></html>`, {
+    const header = config.header === false || /<header\b|id="global_header"/.test(config.html || '') ? '' : '<header><div><a id="default-install" href="https://store.steampowered.com/about/">Install Steam</a></div></header>';
+    const dom = new JSDOM(`<!doctype html><html lang="${language}"><head></head><body>${header}<main>${config.html ?? navigation}</main></body></html>`, {
         url: `https://steamcommunity.com/market/${kind}`,
         runScripts: 'outside-only'
     });
     const { window } = dom;
+    Object.defineProperty(window.document, 'readyState', { configurable: true, value: config.readyState || 'complete' });
     const calls = [];
     window.SSR = { renderContext: { queryData: JSON.stringify({ queries }) }, loaderData: config.loaderData || [] };
     if (config.ssrLanguage) {
@@ -260,6 +277,152 @@ test('SSR pages initialize without legacy Steam globals; compact rows retain all
     assert.equal(app.document.querySelector('#see-modern-market dialog'), null);
 });
 
+test('all three tables use native app metadata without Game tags and filter by the displayed game name', async t => {
+    const names = { 570: 'Dota 2', 730: 'Counter-Strike 2', 322330: 'Don\'t Starve Together', 1256670: 'Library Of Ruina' };
+    const items = [gameItem(1, 570), gameItem(2, 730), gameItem(3, 322330), gameItem(4, 753, 1256670)];
+    for (const kind of ['activelistings', 'buyorders', 'history']) {
+        const records = kind === 'history' ? items.map((item, i) => ({ ...historyEvent(i, Date.now()), description: item.description })) : items;
+        const app = boot(t, kind, [pagedQuery(kind, records), ...Object.entries(names).map(([id, name]) => appQuery(id, name))]);
+        await waitFor(() => app.document.querySelectorAll('tbody a').length === 4);
+        assert.deepEqual([...app.document.querySelectorAll('tbody .see-item small')].map(node => node.textContent.split(' · ')[0]), [
+            'Dota 2', 'Counter-Strike 2', 'Don\'t Starve Together', 'Library Of Ruina (Steam Community Items)'
+        ]);
+        if (kind === 'history') {
+            await searchHistory(app, { name: 'don\'t starve together' });
+            await waitFor(() => searchComplete(app));
+            assert.equal(app.document.querySelector('tbody a').textContent, 'Item 3');
+        } else {
+            for (const [name, id] of [['Dota 2', '1'], ['counter-strike 2', '2'], ['don\'t starve together', '3'], ['Library Of Ruina', '4']]) {
+                app.search(name);
+                assert.deepEqual(app.rows().map(row => row.dataset.id), [id]);
+            }
+        }
+        assert.equal(app.calls.length, 0, 'Seeded names must not require additional network requests');
+    }
+});
+
+test('public game metadata is batched and shared by home tables; late names refresh active filters and preserve selection', async t => {
+    let finish;
+    const items = [gameItem(1, 322330), gameItem(2, 322330), gameItem(3, 730)];
+    const app = boot(t, '', [pagedQuery('activelistings', items), pagedQuery('buyorders', items)], (url, options) => {
+        assert.equal(url.origin, 'https://api.steampowered.com');
+        assert.equal(url.pathname, '/IStoreBrowseService/GetItems/v1/');
+        const payload = JSON.parse(url.searchParams.get('input_json'));
+        assert.deepEqual(payload, { ids: [{ appid: 322330 }, { appid: 730 }], context: { language: 'english', country_code: 'HK' }, data_request: {} });
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.headers, undefined);
+        return new Promise(resolve => {
+            finish = resolve;
+        });
+    }, 'en-US', { html: homeOrdersHTML(), loaderData: [{ storeBrowseContext: { language: 'english', country_code: 'HK' } }] });
+    await waitFor(() => finish);
+    const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
+    panelClick(sell, 'Select All');
+    const input = sell.querySelector('input[type=search]');
+    input.value = 'Don\'t Starve Together';
+    input.dispatchEvent(new app.window.Event('input'));
+    assert.equal(sell.querySelectorAll('tbody tr[data-id]').length, 0);
+    finish(appResponse({ 322330: 'Don\'t Starve Together', 730: 'Counter-Strike 2' }));
+    await waitFor(() => sell.querySelectorAll('tbody tr[data-id]').length === 2);
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 2);
+    assert.match(app.document.querySelector('[data-see-order-kind=buyorders] tbody small').textContent, /Don't Starve Together/);
+    assert.equal(app.calls.length, 1);
+});
+
+test('unseeded game metadata uses sequential batches of at most fifty and falls back to the detected language', async t => {
+    const items = Array.from({ length: 55 }, (_, i) => gameItem(i, 1000 + i));
+    let pending = 0;
+    const app = boot(t, 'activelistings', [query('activelistings', items)], async (url, options) => {
+        assert.equal(++pending, 1);
+        const payload = JSON.parse(url.searchParams.get('input_json'));
+        assert.ok(payload.ids.length <= 50);
+        assert.deepEqual(payload.context, { language: 'schinese', country_code: 'US' });
+        assert.equal(options.credentials, 'omit');
+        await new Promise(resolve => setTimeout(resolve, 5));
+        pending--;
+        return appResponse(Object.fromEntries(payload.ids.map(({ appid }) => [appid, `Game ${appid}`])));
+    }, 'en-US', { ssrLanguage: 'schinese' });
+    await waitFor(() => app.rows().every(row => row.querySelector('small').textContent.startsWith('Game ')));
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url).searchParams.get('input_json')).ids.length), [50, 5]);
+});
+
+test('history game search resolves missing metadata for later pages before matching records', async t => {
+    const events = Array.from({ length: 101 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    events[100].description = gameItem(101, 322330).description;
+    const service = pagedService('history', events);
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 100), events.length, 0, 100)], (url, options) =>
+        url.origin === 'https://api.steampowered.com' ? appResponse({ 322330: 'Don\'t Starve Together' }) : service(url, options));
+    await searchHistory(app, { name: 'starve together' });
+    await waitFor(() => searchComplete(app));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 1);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'Item 101');
+    assert.match(app.document.querySelector('tbody small').textContent, /Don't Starve Together/);
+    assert.equal(app.calls.filter(call => call.url.startsWith('https://api.steampowered.com')).length, 1);
+});
+
+test('history metadata arriving after navigation cannot replace the currently selected page', async t => {
+    const events = Array.from({ length: 101 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    events[0].description = gameItem(1, 322330).description;
+    let finish;
+    const service = pagedService('history', events);
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 100), events.length, 0, 100)], (url, options) =>
+        url.origin === 'https://api.steampowered.com' ? new Promise(resolve => {
+            finish = resolve;
+        }) : service(url, options));
+    await waitFor(() => finish);
+    app.click('2');
+    await waitFor(() => app.document.querySelector('tbody a')?.textContent === 'History item 100');
+    finish(appResponse({ 322330: 'Don\'t Starve Together' }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 1);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 100');
+    assert.equal(app.document.querySelector('[aria-current=page]').textContent, '2');
+});
+
+test('history search stops immediately while shared game metadata remains pending', async t => {
+    let finish;
+    const event = { ...historyEvent(1, Date.now()), description: gameItem(1, 322330).description };
+    const app = boot(t, 'history', [pagedQuery('history', [event])], () => new Promise(resolve => {
+        finish = resolve;
+    }));
+    await waitFor(() => finish);
+    await searchHistory(app, { name: 'starve' });
+    await waitFor(() => [...app.document.querySelectorAll('button')].some(button => button.textContent === 'Stop search'));
+    app.click('Stop search');
+    await waitFor(() => app.document.querySelector('[role=status]').textContent.startsWith('Search stopped.'));
+    assert.ok(!app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
+    finish(appResponse({ 322330: 'Don\'t Starve Together' }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 0);
+    assert.equal(app.calls.length, 1);
+});
+
+test('metadata failures preserve usable order tables and do not trigger a request loop', async t => {
+    for (const failure of [() => response({}, 429), () => response({ response: {} }), () => {
+        throw new Error('network unavailable');
+    }]) {
+        const app = boot(t, 'activelistings', [pagedQuery('activelistings', [gameItem(1, 322330)])], failure);
+        await waitFor(() => app.calls.length === 1);
+        app.click('Select All');
+        app.search('Item');
+        app.search('');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(app.rows().length, 1);
+        assert.match(app.rows()[0].querySelector('small').textContent, /App 322330/);
+        assert.ok(app.rows()[0].querySelector('input').checked);
+        assert.equal(app.calls.length, 1);
+        assert.equal([...app.document.querySelectorAll('button')].find(button => button.textContent === 'Remove selected').disabled, false);
+    }
+});
+
+test('community game labels use the detected UI language while preserving official game names', t => {
+    for (const [language, suffix] of [['english', 'Library Of Ruina (Steam Community Items)'], ['schinese', 'Library Of Ruina（Steam 社区物品）'], ['russian', 'Library Of Ruina (предметы сообщества Steam)']]) {
+        const app = boot(t, 'activelistings', [pagedQuery('activelistings', [gameItem(1, 753, 1256670)]), appQuery(1256670, 'Library Of Ruina')], undefined, 'en-US', { ssrLanguage: language });
+        assert.match(app.document.querySelector('tbody small').textContent, new RegExp(suffix.replace(/[()]/g, '\\$&')));
+        assert.equal(app.calls.length, 0);
+    }
+});
+
 test('current paginated SSR and rgItems/cTotal load complete sell listings and buy orders', async t => {
     for (const kind of ['activelistings', 'buyorders']) {
         const entries = Array.from({ length: 120 }, (_, i) => entry(String(i + 1)));
@@ -283,14 +446,15 @@ test('current paginated SSR and rgItems/cTotal load complete sell listings and b
 test('current history SSR and API provide total counts and aligned pages for browsing and date search', async t => {
     const base = new Date('2026-12-08T12:00:00').getTime();
     const events = Array.from({ length: 1500 }, (_, i) => historyEvent(i, base - i * 3600000));
-    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 50), events.length)], pagedService('history', events));
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 100), events.length, 0, 100)], pagedService('history', events));
     await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-    assert.equal(app.document.querySelectorAll('tbody a').length, 500);
-    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '3');
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,500 records \/ 3 pages/);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 100);
+    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '15');
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,500 records \/ 15 pages/);
+    assert.equal(app.calls.length, 0); // A complete native 100-row page is reused.
     app.click('2');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
-    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 500');
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 100');
     await searchHistory(app, { from: '2026-11-10', to: '2026-11-10' });
     await waitFor(() => searchComplete(app));
     assert.equal(app.document.querySelectorAll('tbody a').length, 24);
@@ -304,8 +468,8 @@ test('current endpoints load all three tables without SSR snapshots', async t =>
         const entries = Array.from({ length: 120 }, (_, i) => kind === 'history' ? historyEvent(i, Date.now() - i * 1000) : entry(String(i + 1)));
         const app = boot(t, kind, [], pagedService(kind, entries));
         await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-        assert.equal(app.document.querySelectorAll('tbody a').length, 120);
-        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[0, 50], [50, 50], [100, 50]]);
+        assert.equal(app.document.querySelectorAll('tbody a').length, kind === 'history' ? 100 : 120);
+        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), kind === 'history' ? [[0, 100]] : [[0, 50], [50, 50], [100, 50]]);
     }
 });
 
@@ -547,12 +711,20 @@ test('nonzero SSR pages cannot skip earlier orders and can seed history at their
     assert.equal(new Set(app.rows().map(row => row.dataset.id)).size, 120);
     assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))[0]), [0, 100]);
 
-    const events = Array.from({ length: 120 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
-    const history = boot(t, 'history', [pagedQuery('history', events.slice(50, 100), 120, 1)], pagedService('history', events));
+    const events = Array.from({ length: 220 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    const history = boot(t, 'history', [pagedQuery('history', events.slice(100, 200), 220, 1, 100)], pagedService('history', events));
     await waitFor(() => !history.document.querySelector('[role=status]').textContent.startsWith('Loading'));
-    assert.equal(history.document.querySelectorAll('tbody a').length, 120);
+    assert.equal(history.document.querySelectorAll('tbody a').length, 100);
     assert.equal(history.document.querySelector('tbody a').textContent, 'History item 0');
-    assert.deepEqual(history.calls.map(call => JSON.parse(new URL(call.url, history.window.location.origin).searchParams.get('qp'))[0]), [0, 100]);
+    assert.equal(history.calls.length, 1);
+    history.click('Next');
+    await waitFor(() => history.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(history.document.querySelector('tbody a').textContent, 'History item 100');
+    assert.equal(history.calls.length, 1); // The nonzero SSR page is reused at its true offset.
+    history.click('Next');
+    await waitFor(() => history.document.querySelector('[aria-current=page]')?.textContent === '3');
+    assert.equal(history.document.querySelectorAll('tbody a').length, 20);
+    assert.deepEqual(history.calls.map(call => JSON.parse(new URL(call.url, history.window.location.origin).searchParams.get('qp'))[0]), [0, 200]);
 });
 
 test('sell listings and buy orders retain small lazy-loaded Steam thumbnails', t => {
@@ -658,7 +830,7 @@ test('buy orders load complete compatibility results when the new endpoint is ra
     assert.equal(app.calls.length, 2);
     app.search('Second');
     assert.equal(app.rows()[0].querySelectorAll('td')[3].textContent, 'HK$ 3.29');
-    assert.equal(app.rows()[0].querySelectorAll('td')[2].textContent, '99');
+    assert.equal(app.rows()[0].querySelectorAll('td')[2].textContent, '0/99');
 });
 
 test('new queries advance by actual returned count when Steam clamps page sizes', async t => {
@@ -754,6 +926,45 @@ test('header selection is scoped to filtered rows and indicates partial selectio
     app.document.querySelector('thead input').click();
     app.search('');
     assert.ok(app.document.querySelector('thead input').checked);
+});
+
+test('buy quantities show purchased/total on home and standalone tables while commitment uses remaining units', t => {
+    const items = [entry('1', 100, { quantity: 1, total: 5 }), entry('2', 100, { quantity: 3, total: 3 }), entry('3', 100, { quantity: 0, total: 5 })];
+    for (const route of ['', 'buyorders']) {
+        const queries = [pagedQuery('buyorders', items), ...(route ? [] : [pagedQuery('activelistings', [])])];
+        const app = boot(t, route, queries, undefined, 'en-US', route ? {} : { html: homeOrdersHTML() });
+        const panel = app.document.querySelector(route ? '#see-modern-market' : '[data-see-order-kind=buyorders]');
+        const quantities = () => [...panel.querySelectorAll('tbody tr[data-id]')].map(row => row.children[2].textContent);
+        assert.deepEqual(quantities(), ['4/5', '0/3', '5/5']);
+        assert.match(panel.querySelector('.see-totals').textContent, /Buy order commitment: HK\$4.00/);
+        const search = panel.querySelector('input[type=search]');
+        search.value = '4/5';
+        search.dispatchEvent(new app.window.Event('input'));
+        assert.deepEqual(quantities(), ['4/5']);
+        assert.equal(app.calls.length, 0);
+    }
+});
+
+test('buy quantities localize numbers and retain a usable total when older descriptions omit the original quantity', t => {
+    for (const [language, locale] of [['english', 'en-US'], ['schinese', 'zh-CN'], ['russian', 'ru-RU']]) {
+        const old = entry('2', 100, { quantity: 2 });
+        delete old.order.quantity;
+        const app = boot(t, 'buyorders', [pagedQuery('buyorders', [entry('1', 100, { quantity: 1, total: 5000 }), old])], undefined, 'en-US', { ssrLanguage: language });
+        const format = value => value.toLocaleString(locale);
+        assert.equal(app.rows()[0].children[2].textContent, `${format(4999)}/${format(5000)}`);
+        assert.equal(app.rows()[1].children[2].textContent, '0/2');
+    }
+});
+
+test('compatibility buy quantities parse purchased/total or combine fresh remaining units with the seeded original total', async t => {
+    for (const quantity of ['4 / 5', '1']) {
+        const app = boot(t, 'buyorders', [query('buyorders', [entry('1', 100, { quantity: 2, total: 5 })], true)], url => url.pathname === '/market/actions'
+            ? response({}, 429)
+            : response({ success: true, start: 0, total_count: 1, results_html: legacyRow('1', 'Item', { buy: true, quantity, price: 'HK$ 1.00' }) }));
+        await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+        assert.equal(app.rows()[0].children[2].textContent, '4/5');
+        assert.match(app.document.querySelector('.see-totals').textContent, /Buy order commitment: HK\$1.00/);
+    }
 });
 
 test('native cancellations do not require a readable session cookie for sell listings or buy orders', async t => {
@@ -964,26 +1175,26 @@ test('missing native controls report a recoverable error without a script-drawn 
     assert.equal(app.document.querySelector('tbody button').disabled, true);
 });
 
-test('history defaults to 500, supports numbered pages, jumps and a partial final page', async t => {
-    const service = historyService(Array.from({ length: 1250 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
+test('history uses 100 rows, supports numbered pages, jumps and a partial final page', async t => {
+    const service = historyService(Array.from({ length: 225 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
     const app = boot(t, 'history', [], (url, options) => {
         assert.equal(options.headers['x-valve-request-type'], 'queryAction');
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
-    assert.deepEqual(JSON.parse(new URL(app.calls[0].url, app.window.location.origin).searchParams.get('qp')), [0, 50]);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 100);
+    assert.deepEqual(JSON.parse(new URL(app.calls[0].url, app.window.location.origin).searchParams.get('qp')), [0, 100]);
     assert.match(app.document.querySelector('.see-history-pagination').textContent, /total pages unknown/);
     assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '');
     app.click('2');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
     const jump = app.document.querySelector('input[aria-label="Page number"]');
     jump.value = '3';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '3');
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 250);
-    assert.equal(JSON.parse(new URL(app.calls.at(-1).url, app.window.location.origin).searchParams.get('qp'))[0], 1225);
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /1,250 records \/ 3 pages/);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 25);
+    assert.equal(JSON.parse(new URL(app.calls.at(-1).url, app.window.location.origin).searchParams.get('qp'))[0], 200);
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /225 records \/ 3 pages/);
     assert.equal(app.click('Next').disabled, true);
 });
 
@@ -996,7 +1207,8 @@ test('history uses SSR rows during rate limits and never requests the removed HT
         assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [50, 25]);
         return response({}, 429);
     });
-    await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.match(app.document.querySelector('[role=status]').textContent, /429/);
     assert.equal(app.document.querySelectorAll('tbody a').length, 50);
     assert.equal(app.document.querySelector('tbody img').width, 32);
     assert.equal(app.document.querySelector('tbody tr').children[3].textContent, 'HK$3.50');
@@ -1016,18 +1228,18 @@ test('empty history and malformed pages terminate without false totals or retry 
 });
 
 test('a jump beyond unknown history keeps the current page and allows an earlier jump', async t => {
-    const app = boot(t, 'history', [], historyService(Array.from({ length: 520 }, (_, i) => historyEvent(i, Date.now() - i * 1000))));
-    await waitFor(() => app.document.querySelectorAll('tbody a').length === 500);
+    const app = boot(t, 'history', [], historyService(Array.from({ length: 170 }, (_, i) => historyEvent(i, Date.now() - i * 1000))));
+    await waitFor(() => app.document.querySelectorAll('tbody a').length === 100);
     const jump = app.document.querySelector('[aria-label="Page number"]');
     jump.value = '99';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('Try an earlier page'));
-    assert.equal(app.document.querySelectorAll('tbody a').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 100);
     assert.equal(app.document.querySelector('[aria-current=page]').textContent, '1');
     app.click('Next');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
-    assert.equal(app.document.querySelectorAll('tbody a').length, 20);
-    assert.match(app.document.querySelector('.see-history-pagination').textContent, /520 records \/ 2 pages/);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 70);
+    assert.match(app.document.querySelector('.see-history-pagination').textContent, /170 records \/ 2 pages/);
 });
 
 test('duplicate history pages stop loading rather than repeating transactions', async t => {
@@ -1045,9 +1257,14 @@ test('history name search scans all batches and results paginate locally', async
     await searchHistory(app, { name: 'ＮＥＥＤＬＥ' });
     await waitFor(() => searchComplete(app));
     assert.match(app.document.querySelector('[role=status]').textContent, /520 matches/);
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
     const before = app.calls.length;
     app.click('Next');
+    assert.equal(app.calls.length, before);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'Needle 100');
+    app.document.querySelector('[aria-label="Page number"]').value = '6';
+    app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
     assert.equal(app.calls.length, before);
     assert.equal(app.document.querySelectorAll('tbody tr').length, 20);
     assert.match(app.document.querySelector('tbody').textContent, /Needle 519/);
@@ -1059,7 +1276,7 @@ test('date-only history search uses binary page lookup and exact full timestamps
     const events = Array.from({ length: 8192 }, (_, i) => historyEvent(i, base - i * 3600000));
     const app = boot(t, 'history', [], historyService(events));
     await waitFor(() => app.document.querySelector('tbody a'));
-    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item name"]').disabled);
+    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
     const before = app.calls.length;
     await searchHistory(app, { from: '2026-03-01', to: '2026-03-02' });
     await waitFor(() => searchComplete(app));
@@ -1135,7 +1352,7 @@ test('history search rejects empty criteria and reversed dates before sending re
     await waitFor(() => app.document.querySelector('tbody a'));
     const before = app.calls.length;
     await searchHistory(app);
-    assert.match(app.document.querySelector('[role=status]').textContent, /Enter an item name/);
+    assert.match(app.document.querySelector('[role=status]').textContent, /Enter an item or game name/);
     await searchHistory(app, { from: '2026-03-02', to: '2026-03-01' });
     assert.match(app.document.querySelector('[role=status]').textContent, /valid date range/);
     assert.equal(app.calls.length, before);
@@ -1160,9 +1377,9 @@ test('stopping history name search aborts the pending request and retains result
     await waitFor(() => app.document.querySelector('[role=status]').textContent.startsWith('Search stopped.'));
     assert.ok(pendingSignal.aborted);
     assert.equal(app.document.querySelector('tbody a').textContent, 'Needle');
-    assert.ok(!app.document.querySelector('[aria-label="Search history by item name"]').disabled);
+    assert.ok(!app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
     app.click('Clear search');
-    await waitFor(() => app.document.querySelectorAll('tbody a').length === 500);
+    await waitFor(() => app.document.querySelectorAll('tbody a').length === 100);
 });
 
 test('stopping during binary date lookup also aborts immediately', async t => {
@@ -1198,14 +1415,18 @@ test('date search reports failure instead of guessing years when the timestamp e
 
 test('history fills a display page from clamped responses without skipping offsets', async t => {
     const offsets = [];
-    const service = historyService(Array.from({ length: 80 }, (_, i) => historyEvent(i, Date.now() - i * 1000)), 25);
+    const service = historyService(Array.from({ length: 130 }, (_, i) => historyEvent(i, Date.now() - i * 1000)), 25);
     const app = boot(t, 'history', [], url => {
         const [start] = JSON.parse(url.searchParams.get('qp'));
         offsets.push(start);
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 80);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 100);
     assert.deepEqual(offsets, [0, 25, 50, 75]);
+    app.click('Next');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 30);
+    assert.deepEqual(offsets, [0, 25, 50, 75, 100, 125]);
 });
 
 test('history errors retain the current page and provide retry; loading disables pagination', async t => {
@@ -1217,49 +1438,58 @@ test('history errors retain the current page and provide retry; loading disables
         }
         return service(url);
     });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 100);
     fail = true;
     app.click('Next');
     assert.ok(app.document.querySelector('.see-history-pagination button').disabled);
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
-    assert.equal(app.document.querySelectorAll('tbody tr').length, 500);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
     assert.equal(app.document.querySelector('[aria-current=page]').textContent, '1');
     fail = false;
     app.click('Retry');
     await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
 });
 
-test('changing history page size keeps the current position and rolls back after a failed request', async t => {
-    let fail = false;
-    const service = historyService(Array.from({ length: 1250 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
-    const app = boot(t, 'history', [], url => {
-        if (fail) {
-            return response({}, 429);
-        }
-        return service(url);
-    });
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
-    let select = app.document.querySelector('select');
-    select.value = '25';
-    select.dispatchEvent(new app.window.Event('change'));
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 25);
+test('fixed history pages issue one native 100-row request at a time without a page-size selector', async t => {
+    const events = Array.from({ length: 225 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    const app = boot(t, 'history', [], pagedService('history', events));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.document.querySelector('.see-history-pagination select'), null);
+    app.click('Next');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '2');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 100');
     const jump = app.document.querySelector('[aria-label="Page number"]');
-    jump.value = '40';
+    jump.value = '3';
     app.document.querySelector('.see-history-pagination').dispatchEvent(new app.window.Event('submit', { cancelable: true }));
-    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '40');
-    select = app.document.querySelector('select');
-    fail = true;
-    select.value = '500';
-    select.dispatchEvent(new app.window.Event('change'));
-    await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('429'));
-    assert.equal(app.document.querySelector('select').value, '25');
-    fail = false;
-    app.click('Retry');
-    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 500);
-    select = app.document.querySelector('select');
-    assert.equal(select.value, '500');
-    assert.equal(app.document.querySelector('[aria-current=page]').textContent, '2');
-    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 500');
+    await waitFor(() => app.document.querySelector('[aria-current=page]')?.textContent === '3');
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 25);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 200');
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))), [[0, 100], [100, 100], [200, 100]]);
+    assert.equal(app.document.querySelector('.see-history-pagination select'), null);
+});
+
+test('a native 50-row preview is replaced by one coherent 100-row response, without mixing old and new transactions', async t => {
+    const old = Array.from({ length: 50 }, (_, i) => historyEvent(i, Date.now() - i * 1000, `Old ${i}`));
+    const fresh = Array.from({ length: 100 }, (_, i) => historyEvent(i + 1000, Date.now() - i * 1000, `Fresh ${i}`));
+    let finish;
+    const app = boot(t, 'history', [pagedQuery('history', old, 300)], (url, options) => {
+        assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [0, 100]);
+        assert.equal(options.headers['x-valve-request-type'], 'queryAction');
+        return new Promise(resolve => {
+            finish = resolve;
+        });
+    });
+    await waitFor(() => finish);
+    assert.equal(app.document.querySelectorAll('tbody a').length, 50);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'Old 0');
+    finish(response({ data: { eResult: 1, rgItems: fresh, cTotal: 300 } }));
+    await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+    assert.deepEqual([...app.document.querySelectorAll('tbody a')].map(node => node.textContent), fresh.map(event => event.description.name));
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.document.querySelector('[aria-label="Page number"]').max, '3');
 });
 
 test('untrusted names render as text; native content can be restored; SPA navigation remounts once', async t => {
@@ -1679,15 +1909,31 @@ test('settings target Install Steam rather than the navigation About link and re
     assert.equal(app.document.querySelector('.see-settings-dialog').open, true);
 });
 
-test('a late Steam header moves the existing settings entry out of the page body', async t => {
-    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])]);
-    const settingsEntry = app.document.querySelector('#see-market-settings');
+test('a late Steam header receives the settings entry without displaying a fallback in the body', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { header: false });
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
     const header = app.document.createElement('header');
     header.innerHTML = '<nav><a href="https://store.steampowered.com/about/">About</a></nav><div><a id="install" href="https://store.steampowered.com/about/?l=russian">Установить Steam</a><button>Account</button></div>';
     app.document.body.prepend(header);
-    await waitFor(() => app.document.querySelector('#install').previousElementSibling === settingsEntry);
+    await waitFor(() => app.document.querySelector('#install').previousElementSibling?.id === 'see-market-settings');
     assert.equal(app.document.querySelectorAll('#see-market-settings').length, 1);
     assert.equal(header.querySelector('nav #see-market-settings'), null);
+});
+
+test('market settings wait for page load and the Install Steam destination, then appear in place', async t => {
+    const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, 'en-US', { readyState: 'loading' });
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
+    assert.equal(app.rows().length, 1);
+    app.window.dispatchEvent(new app.window.Event('popstate'));
+    assert.equal(app.document.querySelector('#see-market-settings'), null);
+    Object.defineProperty(app.document, 'readyState', { configurable: true, value: 'complete' });
+    app.window.dispatchEvent(new app.window.Event('load'));
+    const settings = app.document.querySelector('#see-market-settings');
+    assert.ok(settings);
+    assert.equal(settings.hidden, false);
+    assert.equal(app.document.querySelector('#default-install').parentElement.previousElementSibling, settings);
+    app.click('SEE settings');
+    assert.ok(app.document.querySelector('.see-settings-dialog').open);
 });
 
 test('market settings reject reversed bounds and recalculate colors immediately using cached data', async t => {
@@ -2548,8 +2794,8 @@ test('localized market controls preserve item data and sort, filter and select c
 
 test('localized history search supports validation, progress and results without translating item names', async t => {
     for (const [language, labels] of [
-        ['schinese', { start: '开始搜索', clear: '清除搜索', name: '按物品名称搜索历史记录', from: '起始日期', invalid: '请输入物品名称', completed: '搜索完成', purchased: '已购入' }],
-        ['russian', { start: 'Начать поиск', clear: 'Очистить поиск', name: 'Поиск в истории по названию предмета', from: 'Дата начала', invalid: 'Введите название предмета', completed: 'Поиск завершён', purchased: 'Куплено' }]
+        ['schinese', { start: '开始搜索', clear: '清除搜索', name: '按物品或游戏名称搜索历史记录', from: '起始日期', invalid: '请输入物品或游戏名称', completed: '搜索完成', purchased: '已购入' }],
+        ['russian', { start: 'Начать поиск', clear: 'Очистить поиск', name: 'Поиск в истории по названию предмета или игры', from: 'Дата начала', invalid: 'Введите название предмета или игры', completed: 'Поиск завершён', purchased: 'Куплено' }]
     ]) {
         const events = [historyEvent(1, Date.UTC(2026, 10, 20), 'Select All'), historyEvent(2, Date.UTC(2026, 10, 19), 'Other')];
         const app = boot(t, 'history', [], historyService(events), 'en-US', { ssrLanguage: language });
