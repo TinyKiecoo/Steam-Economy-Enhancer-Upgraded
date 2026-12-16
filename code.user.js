@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.16
+// @version            7.8.17
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -1297,6 +1297,13 @@
             return { items, start, more, total, paged };
         }
 
+        function buyQuantity(remaining, total = remaining) {
+            const quantity = Number(remaining);
+            const quantityTotal = Number(total);
+            const purchased = quantityTotal - quantity;
+            return { quantity, quantityTotal, quantityText: `${purchased.toLocaleString(locale)}/${quantityTotal.toLocaleString(locale)}` };
+        }
+
         function modernRow(entry, kind, nativeOffset = null) {
             const buy = kind === 'buyorders';
             const data = buy ? entry.order : entry.listing;
@@ -1315,7 +1322,7 @@
                 image: itemImage(description),
                 date: Number(data.time_created || 0) * 1000,
                 dateText: dateText(Number(data.time_created || 0) * 1000),
-                quantity: Number(buy ? data.quantity_remaining : data.asset?.amount || 1),
+                ...(buy ? buyQuantity(data.quantity_remaining, data.quantity) : { quantity: Number(data.asset?.amount || 1) }),
                 price,
                 priceText: money(price, currency),
                 seller,
@@ -1347,11 +1354,14 @@
                 priceNode?.querySelector('.market_listing_inline_buyorder_qty')?.remove();
                 const priceText = priceNode?.textContent.replace(/\s+/g, ' ').trim() || '—';
                 const id = node.id.replace(/^my(?:listing|buyorder)_/, '');
+                const known = enriched.get(id);
                 const description = descriptions.get(node.id) || descriptions.get(node.id.replace('mybuyorder_', 'mbuyorder_')) || {};
                 const dates = node.querySelectorAll('.market_listing_listed_date.can_combine');
                 const href = link?.getAttribute('href') || itemURL(description);
                 description.appid ||= Number(new URL(href, location.origin).pathname.split('/')[3]);
                 const gameFallback = node.querySelector('.market_listing_game_name')?.textContent.trim() || '';
+                const quantities = node.querySelector('.market_listing_buyorder_qty')?.textContent.trim().split('/').map(value => Number(value.replace(/\D/g, '')));
+                const quantity = quantities?.[0] ?? Number(description.amount || 1);
                 const row = {
                     id,
                     name: name?.textContent.trim() || '',
@@ -1363,7 +1373,7 @@
                     image: itemImage(description, node.querySelector('.market_listing_item_img')?.getAttribute('src')),
                     date: legacyDate(dates[0]?.textContent || ''),
                     dateText: dates[0]?.textContent.trim() || '—',
-                    quantity: Number(node.querySelector('.market_listing_buyorder_qty')?.textContent.trim() || description.amount || 1),
+                    ...(kind === 'buyorders' ? buyQuantity(quantities?.length === 2 ? quantities[1] - quantity : quantity, quantities?.[1] ?? known?.quantityTotal ?? quantity) : { quantity }),
                     price: numberFromPrice(priceText),
                     priceText: priceText.split('(')[0].trim(),
                     sellerText: priceText.match(/\(([^)]+)\)/)?.[1] || '',
@@ -1371,7 +1381,6 @@
                     typicalText: '—',
                     currency: walletCurrency
                 };
-                const known = enriched.get(id);
                 return known ? {
                     ...row,
                     description: known.description,
@@ -1590,7 +1599,7 @@
             return [row.name, row.game, row.type, row.description.market_hash_name,
                 ...(row.description.tags || []).map(t => t.localized_tag_name),
                 ...(row.description.descriptions || []).map(d => d.value),
-                row.dateText, row.quantity, row.priceText, (row.price / 100).toFixed(2), row.sellerText, row.typicalText,
+                row.dateText, row.quantity, row.quantityText, row.priceText, (row.price / 100).toFixed(2), row.sellerText, row.typicalText,
                 row.typical == null ? '' : (row.typical / 100).toFixed(2)].join(' ').normalize('NFKC').toLocaleLowerCase();
         }
 
@@ -1631,7 +1640,7 @@
                 });
                 td.append(checkbox);
                 tr.append(td, itemCell(row));
-                tr.append(element('td', state.kind === 'buyorders' ? row.quantity : row.dateText));
+                tr.append(element('td', state.kind === 'buyorders' ? row.quantityText : row.dateText));
                 const price = element('td', row.priceText);
                 if (state.kind !== 'buyorders' && priceColorsEnabled()) {
                     renderPriceRating(row, price, state);
@@ -2435,17 +2444,21 @@
 
         function historyUI(state) {
             state.page = 1;
-            state.pageSize = 50;
+            state.pageSize = 100;
             state.total = null;
             state.historyPages = new Map();
             state.historyPaged = false;
-            seedRows('history').forEach(batch => {
+            const pages = seedRows('history');
+            pages.forEach(batch => {
                 if (batch.start % 25 === 0 && (!batch.more || batch.items.length % 25 === 0)) {
                     state.historyPaged ||= batch.paged;
                     if (batch.total != null) {
                         state.total = batch.total;
                     }
-                    cacheHistoryBatch(state, batch.start, batch.items, batch.more);
+                    // A native 50-row preview must not be mixed with a newer 100-row response.
+                    if (!batch.paged || !batch.more || batch.items.length >= state.pageSize) {
+                        cacheHistoryBatch(state, batch.start, batch.items, batch.more);
+                    }
                 }
             });
             state.historyRequested = state.historyPages.size > 0;
@@ -2456,6 +2469,10 @@
             const head = table.createTHead().insertRow();
             [t('Name'), t('Listed on'), t('Acted on'), t('Price'), t('Action')].forEach(text => head.append(element('th', text)));
             state.body = table.createTBody();
+            const preview = pages.find(batch => batch.start === 0);
+            if (preview) {
+                historyRows(state, preview.items.slice(0, state.pageSize).map(historyEventRow));
+            }
             loadHistory(state, 1);
         }
 
@@ -2533,8 +2550,8 @@
                 return { events: [], more: false };
             }
             await paceHistorySearch(state, run);
-            const start = state.historyPaged ? Math.floor(page / 2) * 50 : page * 25;
-            const count = state.historyPaged || start === 0 ? 50 : 25;
+            const start = state.historyPaged ? Math.floor(page / 4) * 100 : page * 25;
+            const count = state.historyPaged || start === 0 ? 100 : 25;
             const data = await queryAction('QueryMyHistory', [start, count], state, run.controller.signal);
             state.controller.signal.throwIfAborted();
             run.controller.signal.throwIfAborted();
