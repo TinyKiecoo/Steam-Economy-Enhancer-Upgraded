@@ -727,21 +727,40 @@ test('nonzero SSR pages cannot skip earlier orders and can seed history at their
     assert.deepEqual(history.calls.map(call => JSON.parse(new URL(call.url, history.window.location.origin).searchParams.get('qp'))[0]), [0, 200]);
 });
 
-test('sell listings and buy orders retain small lazy-loaded Steam thumbnails', t => {
+test('sell listings and buy orders match Steam’s 44px lazy-loaded thumbnails', t => {
     for (const kind of ['activelistings', 'buyorders']) {
         const app = boot(t, kind, [query(kind, [entry('1', 329, { icon: 'test-icon' })])]);
         const image = app.document.querySelector('tbody .see-item-image');
         assert.ok(image);
         assert.equal(image.src, 'https://community.steamstatic.com/economy/image/test-icon/64fx64f');
-        assert.equal(image.width, 32);
-        assert.equal(image.height, 32);
-        assert.equal(app.window.getComputedStyle(image).width, '32px');
-        assert.equal(app.window.getComputedStyle(image).height, '32px');
+        assert.equal(image.width, 44);
+        assert.equal(image.height, 44);
+        assert.equal(app.window.getComputedStyle(image).width, '44px');
+        assert.equal(app.window.getComputedStyle(image).height, '44px');
         assert.equal(image.loading, 'lazy');
         assert.equal(image.alt, '');
         image.dispatchEvent(new app.window.Event('error'));
         assert.equal(app.document.querySelector('.see-item-image'), null);
         assert.ok(app.rows()[0].textContent.includes('Item 1'));
+    }
+});
+
+test('orders use only Steam hex colors and retain localized labels for compact controls', t => {
+    const good = entry('1');
+    const invalid = entry('2');
+    Object.assign(good.description, { name_color: 'b0C3D9', background_color: '393b3e' });
+    Object.assign(invalid.description, { name_color: 'inherit', background_color: 'red; display:none' });
+    for (const [kind, action, column] of [['activelistings', '修改', '上架时间'], ['buyorders', '取消', '数量']]) {
+        const app = boot(t, kind, [query(kind, [good, invalid])], undefined, 'zh-CN');
+        const [first, second] = app.rows();
+        assert.equal(first.querySelector('a').style.color, 'rgb(176, 195, 217)');
+        assert.equal(first.style.getPropertyValue('--see-item-color'), '#393b3e');
+        assert.equal(second.querySelector('a').style.color, '');
+        assert.equal(second.style.getPropertyValue('--see-item-color'), '');
+        assert.equal(first.cells[2].dataset.label, column);
+        const actionButton = first.querySelector('button');
+        assert.equal(actionButton.title, action);
+        assert.equal(actionButton.getAttribute('aria-label'), action);
     }
 });
 
@@ -754,8 +773,8 @@ test('compatibility buy orders retain their existing Steam images', async t => {
         await waitFor(() => app.document.querySelector('.see-item-image'));
         const image = app.document.querySelector('.see-item-image');
         assert.equal(image.src, imageURL);
-        assert.equal(image.width, 32);
-        assert.equal(image.height, 32);
+        assert.equal(image.width, 44);
+        assert.equal(image.height, 44);
     }
 });
 
@@ -1175,6 +1194,22 @@ test('missing native controls report a recoverable error without a script-drawn 
     assert.equal(app.document.querySelector('tbody button').disabled, true);
 });
 
+test('history groups each localized action with its timestamp and preserves the corresponding price', async t => {
+    const bought = historyEvent(1, Date.UTC(2026, 11, 12, 10));
+    const sold = historyEvent(2, Date.UTC(2026, 11, 11, 10));
+    sold.event_type = 3;
+    sold.purchase = { received_amount: '235', received_currencyid: '2029' };
+    const app = boot(t, 'history', [pagedQuery('history', [bought, sold])], undefined, 'zh-CN');
+    await waitFor(() => app.document.querySelectorAll('.see-history tbody tr').length === 2);
+    for (const [selector, event, action, price] of [['.see-purchased', bought, '已购入', '3.50'], ['.see-sold', sold, '已售出', '2.35']]) {
+        const row = app.document.querySelector(selector);
+        assert.equal(row.cells[1].textContent, new Date(event.time_listing).toLocaleString('zh-CN'));
+        assert.equal(row.cells[2].querySelector('span').textContent, action);
+        assert.ok(row.cells[2].textContent.endsWith(new Date(event.time_event).toLocaleString('zh-CN')));
+        assert.ok(row.cells[3].textContent.endsWith(price));
+    }
+});
+
 test('history uses 100 rows, supports numbered pages, jumps and a partial final page', async t => {
     const service = historyService(Array.from({ length: 225 }, (_, i) => historyEvent(i, Date.now() - i * 1000)));
     const app = boot(t, 'history', [], (url, options) => {
@@ -1210,7 +1245,7 @@ test('history uses SSR rows during rate limits and never requests the removed HT
     await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
     assert.match(app.document.querySelector('[role=status]').textContent, /429/);
     assert.equal(app.document.querySelectorAll('tbody a').length, 50);
-    assert.equal(app.document.querySelector('tbody img').width, 32);
+    assert.equal(app.document.querySelector('tbody img').width, 44);
     assert.equal(app.document.querySelector('tbody tr').children[3].textContent, 'HK$3.50');
     assert.equal(app.calls.length, 1);
 });
@@ -1584,7 +1619,7 @@ test('sell prices use the upstream reference rather than typical prices; selecti
     assert.equal(app.document.activeElement, checkbox);
     const cells = app.rows().map(row => row.querySelector('[data-see-price-rating]'));
     assert.deepEqual(cells.map(cell => cell.dataset.seePriceRating), ['overpriced', 'fair', 'underpriced', 'overpriced']);
-    assert.deepEqual(cells.slice(0, 3).map(cell => app.window.getComputedStyle(cell).backgroundColor), ['rgb(129, 48, 48)', 'rgb(73, 100, 36)', 'rgb(131, 116, 51)']);
+    assert.deepEqual(cells.slice(0, 3).map(cell => app.window.getComputedStyle(cell).color), ['rgb(255, 149, 146)', 'rgb(157, 196, 115)', 'rgb(245, 225, 71)']);
     assert.match(cells[0].title, /Calculated price: HK\$3.00 · Overpriced/);
     assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, 1);
     assert.equal(app.calls.filter(call => call.url.startsWith('/market/pricehistory/')).length, 1);
@@ -1772,11 +1807,12 @@ test('finished checks distinguish failed prices from pending work and check non-
     const cells = () => app.rows().map(row => row.querySelector('[data-see-price-rating]'));
     assert.equal(cells()[0].dataset.seePriceRating, 'fair');
     assert.equal(cells()[1].dataset.seePriceRating, 'unchecked');
+    assert.equal(app.window.getComputedStyle(cells()[1]).color, 'rgb(112, 184, 255)');
     finish(response({ data: { success: false } }));
     await waitFor(() => pricingDone(app));
     assert.deepEqual(cells().map(cell => cell.dataset.seePriceRating), ['fair', 'unavailable', 'fair']);
-    assert.equal(app.window.getComputedStyle(cells()[1]).backgroundColor, 'rgb(73, 81, 90)');
-    assert.equal(app.window.getComputedStyle(cells()[2]).backgroundColor, 'rgb(73, 100, 36)');
+    assert.equal(app.window.getComputedStyle(cells()[1]).color, 'rgb(154, 159, 165)');
+    assert.equal(app.window.getComputedStyle(cells()[2]).color, 'rgb(157, 196, 115)');
     assert.match(cells()[1].title, /Price unavailable: Steam did not return a complete order book/);
     assert.match(cells()[2].title, /Market reference for this item type; instance attributes may affect value/);
     assert.equal(app.click('Select overpriced').disabled, true);

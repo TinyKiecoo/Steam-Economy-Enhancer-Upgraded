@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.17
+// @version            7.9.1
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -1608,8 +1608,16 @@
             return state.rows.filter(row => terms.every(term => searchText(row).includes(term)));
         }
 
+        function labeledCell(text, label) {
+            const cell = element('td', text);
+            cell.dataset.label = label;
+            return cell;
+        }
+
         function renderOrders(state) {
             const rows = matches(state);
+            const buy = state.kind === 'buyorders';
+            const { columns } = state;
             if (state.sort) {
                 const { key, direction } = state.sort;
                 rows.sort((a, b) => {
@@ -1624,6 +1632,10 @@
             for (const row of rows) {
                 const tr = element('tr');
                 tr.dataset.id = row.id;
+                const background = row.description.background_color;
+                if (/^[0-9a-f]{6}$/i.test(background)) {
+                    tr.style.setProperty('--see-item-color', `#${background}`);
+                }
                 const td = element('td');
                 const checkbox = element('input');
                 checkbox.type = 'checkbox';
@@ -1640,18 +1652,24 @@
                 });
                 td.append(checkbox);
                 tr.append(td, itemCell(row));
-                tr.append(element('td', state.kind === 'buyorders' ? row.quantityText : row.dateText));
-                const price = element('td', row.priceText);
-                if (state.kind !== 'buyorders' && priceColorsEnabled()) {
-                    renderPriceRating(row, price, state);
-                    state.priceCells.set(row, price);
+                tr.append(buy ? labeledCell(row.quantityText, columns.quantity) : labeledCell(row.dateText, columns.date));
+                const price = labeledCell(row.priceText, columns.price);
+                if (!buy) {
+                    price.className = 'see-ask';
+                    if (priceColorsEnabled()) {
+                        renderPriceRating(row, price, state);
+                        state.priceCells.set(row, price);
+                    }
                 }
                 if (row.sellerText) {
                     price.append(element('small', `(${row.sellerText})`));
                 }
-                tr.append(price, element('td', row.typicalText));
+                tr.append(price, labeledCell(row.typicalText, columns.typical));
                 const actions = element('td');
-                const action = button(state.kind === 'buyorders' ? t('Cancel') : t('Modify'), () => state.kind === 'buyorders' ? removeOrders(state, [row]) : modifyOrder(state, row), actions);
+                const action = button('', () => buy ? removeOrders(state, [row]) : modifyOrder(state, row), actions);
+                action.className = buy ? 'see-row-action see-cancel' : 'see-row-action see-modify';
+                action.title = buy ? t('Cancel') : t('Modify');
+                action.setAttribute('aria-label', action.title);
                 action.disabled = state.busy || state.loading;
                 tr.append(actions);
                 state.body.append(tr);
@@ -1680,8 +1698,8 @@
                 const image = element('img', null, 'see-item-image');
                 image.src = row.image;
                 image.alt = '';
-                image.width = 32;
-                image.height = 32;
+                image.width = 44;
+                image.height = 44;
                 image.loading = 'lazy';
                 image.decoding = 'async';
                 image.addEventListener('error', () => image.remove(), { once: true });
@@ -1695,7 +1713,13 @@
             }
             link.target = '_blank';
             link.rel = 'noopener noreferrer';
-            text.append(link, element('small', [...new Set([row.game, row.type].filter(Boolean))].join(' · ')));
+            const color = row.description.name_color;
+            if (/^[0-9a-f]{6}$/i.test(color)) {
+                link.style.color = `#${color}`;
+            }
+            const details = element('small', [...new Set([row.game, row.type].filter(Boolean))].join(' · '));
+            details.title = details.textContent;
+            text.append(link, details);
             content.append(text);
             td.append(content);
             return td;
@@ -2365,15 +2389,29 @@
             }
         }
 
-        function ordersUI(state) {
-            const toolbar = element('div', null, 'see-toolbar');
+        function marketHeading(host, label, path) {
+            const heading = element('div', null, 'see-heading');
+            heading.append(element('h3', label));
+            if (path) {
+                button(t('Show original Steam list'), () => {
+                    suppressedPath = path;
+                    cleanup();
+                }, heading);
+            }
+            host.append(heading);
+            return heading;
+        }
+
+        function ordersUI(state, heading) {
+            const buy = state.kind === 'buyorders';
+            const toolbar = element('div', null, 'see-toolbar see-order-controls');
             state.search = element('input');
             state.search.type = 'search';
             state.search.placeholder = t('Search names, games, types, prices…');
             state.search.setAttribute('aria-label', t('Search all item information'));
             state.search.addEventListener('input', () => renderOrders(state));
-            state.remove = button(state.kind === 'buyorders' ? t('Cancel selected') : t('Remove selected'), () => removeOrders(state, state.rows.filter(row => state.selected.has(row.id))), toolbar);
-            if (state.kind !== 'buyorders') {
+            state.remove = button(buy ? t('Cancel selected') : t('Remove selected'), () => removeOrders(state, state.rows.filter(row => state.selected.has(row.id))), toolbar);
+            if (!buy) {
                 state.reprice = button(t('Reprice selected'), () => repriceOrders(state), toolbar);
                 state.reprice.title = t('Reprice selected listings using your pricing algorithm and offset');
                 state.selectOverpriced = button(t('Select overpriced'), () => {
@@ -2398,11 +2436,15 @@
             state.count = element('p', '', 'see-status');
             state.totals = element('div', '', 'see-totals');
             state.totals.setAttribute('aria-live', 'polite');
-            state.host.append(state.totals, toolbar, state.count);
+            heading.insertBefore(state.totals, heading.querySelector('button'));
+            const summary = element('div', null, 'see-summary');
+            summary.append(state.count);
             if (state.pricingStatus) {
-                state.host.append(state.pricingStatus);
+                summary.append(state.pricingStatus);
             }
+            state.host.append(toolbar, summary);
             const table = makeTable(state);
+            table.classList.add('see-orders');
             const head = table.createTHead().insertRow();
             const selection = element('th');
             state.all = element('input');
@@ -2415,8 +2457,13 @@
             });
             selection.append(state.all);
             head.append(selection);
-            const columns = [['name', t('Name')], [state.kind === 'buyorders' ? 'quantity' : 'date', state.kind === 'buyorders' ? t('Quantity') : t('Listed on')], ['price', state.kind === 'buyorders' ? t('Bid price') : t('Asking price')], ['typical', t('Typical price')]];
-            for (const [key, text] of columns) {
+            state.columns = {
+                name: t('Name'),
+                [buy ? 'quantity' : 'date']: buy ? t('Quantity') : t('Listed on'),
+                price: buy ? t('Bid price') : t('Asking price'),
+                typical: t('Typical price')
+            };
+            for (const [key, text] of Object.entries(state.columns)) {
                 const th = element('th');
                 th.scope = 'col';
                 th.setAttribute('aria-sort', 'none');
@@ -2429,7 +2476,9 @@
                 sort.title = t('Sort by {p0} in ascending or descending order', { p0: text.toLowerCase() });
                 head.append(th);
             }
-            head.append(element('th', t('Action')));
+            const actions = element('th');
+            actions.append(element('span', t('Action'), 'see-visually-hidden'));
+            head.append(actions);
             state.body = table.createTBody();
             loadOrders(state);
         }
@@ -2466,8 +2515,10 @@
             state.pager = element('form', null, 'see-toolbar see-history-pagination');
             state.host.append(state.pager);
             const table = makeTable(state);
+            table.classList.add('see-history');
             const head = table.createTHead().insertRow();
-            [t('Name'), t('Listed on'), t('Acted on'), t('Price'), t('Action')].forEach(text => head.append(element('th', text)));
+            head.className = 'see-visually-hidden';
+            [t('Name'), t('Listed on'), t('Acted on'), t('Price')].forEach(text => head.append(element('th', text)));
             state.body = table.createTBody();
             const preview = pages.find(batch => batch.start === 0);
             if (preview) {
@@ -2591,7 +2642,7 @@
                 dateText: dateText(Number(event.time_listing)),
                 actedText: dateText(Number(event.time_event)),
                 priceText: money(price, bought ? purchase.currencyid : purchase.received_currencyid),
-                action: bought ? t('Purchased') : t('Sold')
+                bought
             };
         }
 
@@ -2603,8 +2654,10 @@
             const rendered = state.historyRenderedRows;
             state.body.replaceChildren();
             rows.forEach(row => {
-                const tr = element('tr');
-                tr.append(itemCell(row), ...[row.dateText, row.actedText, row.priceText, row.action].map(text => element('td', text)));
+                const tr = element('tr', null, row.bought ? 'see-purchased' : 'see-sold');
+                const acted = element('td');
+                acted.append(element('span', row.bought ? t('Purchased') : t('Sold')), row.actedText);
+                tr.append(itemCell(row), labeledCell(row.dateText, t('Listed on')), acted, labeledCell(row.priceText, t('Price')));
                 state.body.append(tr);
             });
             updateRowGames(rows, state.controller.signal).then(changed => {
@@ -2615,7 +2668,7 @@
             });
             if (!rows.length) {
                 const cell = element('td', state.searchResults == null ? t('No market history.') : t('No matching records found.'));
-                cell.colSpan = 5;
+                cell.colSpan = 4;
                 state.body.insertRow().append(cell);
             }
         }
@@ -3069,23 +3122,18 @@
             host.id = 'see-modern-market';
             const state = { path, host, home: true, controller: new AbortController(), ownStates: [] };
             view = state;
-            const title = element('div', null, 'see-toolbar');
-            button(t('Show original Steam list'), () => {
-                suppressedPath = path;
-                cleanup();
-            }, title);
-            host.append(title);
             attachHomePanels(state, panels);
             for (const kind of ['activelistings', 'buyorders']) {
                 const section = element('section');
                 section.dataset.seeOrderKind = kind;
-                section.append(element('h3', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders')));
+                const sell = kind === 'activelistings';
+                const heading = marketHeading(section, sell ? t('Your sell listings') : t('Your buy orders'), sell ? path : null);
                 host.append(section);
                 const own = { host: section, kind, home: true, controller: state.controller, rows: [], selected: new Set(), loading: false, busy: false };
                 own.status = element('div', '', 'see-status');
                 own.status.setAttribute('role', 'status');
                 state.ownStates.push(own);
-                ordersUI(own);
+                ordersUI(own, heading);
                 section.append(own.status);
             }
         }
@@ -3137,19 +3185,13 @@
             }
             const state = { host, path, kind, controller: new AbortController(), rows: [], selected: new Set(), loading: false, busy: false };
             view = state;
-            const title = element('div', null, 'see-toolbar');
-            title.append(element('strong', kind === 'history' ? t('Market history') : kind === 'buyorders' ? t('Buy orders') : t('Sell listings')));
-            button(t('Show original Steam list'), () => {
-                suppressedPath = path;
-                cleanup();
-            }, title);
-            host.append(title);
+            const heading = marketHeading(host, kind === 'history' ? t('Market history') : kind === 'buyorders' ? t('Buy orders') : t('Sell listings'), path);
             state.status = element('div', '', 'see-status');
             state.status.setAttribute('role', 'status');
             if (kind === 'history') {
                 historyUI(state);
             } else {
-                ordersUI(state);
+                ordersUI(state, heading);
             }
             host.append(state.status);
         }
@@ -3437,25 +3479,19 @@
         }
 
         function mountItemOrders(state, myOrders) {
-            const title = element('div', null, 'see-toolbar');
-            title.append(element('strong', t('Your orders for this item')));
-            button(t('Show original Steam list'), () => {
-                suppressedPath = state.path;
-                cleanup();
-            }, title);
-            state.host.append(title);
+            marketHeading(state.host, t('Your orders for this item'), state.path);
             for (const [kind, native] of [['activelistings', myOrders?.rgSellOrders], ['buyorders', myOrders?.rgBuyOrders]]) {
                 if (myOrders && !native?.length) {
                     continue;
                 }
                 const section = element('section');
-                section.append(element('h3', kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders')));
+                const heading = marketHeading(section, kind === 'activelistings' ? t('Your sell listings') : t('Your buy orders'));
                 state.host.append(section);
                 const own = { host: section, kind, item: state.item, controller: state.controller, rows: [], selected: new Set(), loading: false, busy: false };
                 own.status = element('div', '', 'see-status');
                 own.status.setAttribute('role', 'status');
                 state.ownStates.push(own);
-                ordersUI(own);
+                ordersUI(own, heading);
                 section.append(own.status);
             }
         }
@@ -3528,53 +3564,162 @@
             [data-see-native-market]:has(dialog[open]) > :not(dialog[open], :has(dialog[open])),
             [data-see-native-market] :has(dialog[open]):not(dialog, dialog *) > :not(dialog[open], :has(dialog[open])) { display:none !important; }
             #see-modern-market:empty { display:none; }
-            .see-modern-market { color:#d6d7d8; margin-top:16px; font:14px/1.4 Arial,sans-serif; }
-            .see-modern-market .see-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:10px 0; }
-            .see-modern-market button, .see-modern-market input, .see-modern-market select { font:inherit; color:#e8edf2; border:1px solid #526779; border-radius:3px; padding:6px 10px; background:#263b4d; }
-            .see-modern-market button { cursor:pointer; }
-            .see-modern-market button:hover:not(:disabled) { background:#36556f; }
-            .see-modern-market button:disabled { opacity:.5; cursor:default; }
-            .see-modern-market input[type=search] { flex:1; min-width:180px; background:#152332; }
-            .see-modern-market input[type=number] { width:80px; }
-            .see-modern-market input[type=checkbox] { width:16px; height:16px; accent-color:#66c0f4; cursor:pointer; }
-            .see-modern-market button:focus-visible, .see-modern-market input:focus-visible { outline:2px solid #66c0f4; outline-offset:2px; }
-            .see-table-wrap { overflow-x:auto; }
-            .see-table { width:100%; border-collapse:collapse; text-align:left; background:#192a39; }
-            .see-table th, .see-table td { padding:7px 10px; border-bottom:1px solid #344554; vertical-align:middle; }
-            .see-table th { background:#22384b; white-space:nowrap; }
-            .see-table th button { padding:0; background:none; border:0; }
-            .see-table th[aria-sort=ascending] button::after { content:' ▲'; }
-            .see-table th[aria-sort=descending] button::after { content:' ▼'; }
-            .see-table tbody tr:hover { background:#243c50; }
-            .see-table .see-item { min-width:230px; }
-            .see-item-content { display:flex; align-items:center; gap:8px; }
-            .see-item-image { display:block; width:32px; height:32px; flex:0 0 32px; object-fit:contain; }
-            .see-item-text { min-width:0; }
-            .see-table a { color:#d8e9f5; text-decoration:none; overflow-wrap:anywhere; }
-            .see-table a:hover { color:#66c0f4; text-decoration:underline; }
-            .see-table small { display:block; color:#99aaba; font-size:12px; }
-            .see-table td:not(.see-item) { white-space:nowrap; }
-            .see-table [data-see-price-rating=overpriced] { background:#813030; }
-            .see-table [data-see-price-rating=underpriced] { background:#837433; }
-            .see-table [data-see-price-rating=fair] { background:#496424; }
-            .see-table [data-see-price-rating=unchecked] { background:#26566c; }
-            .see-table [data-see-price-rating=unavailable] { background:#49515a; }
-            .see-modern-market [aria-current=page] { background:#42738c; opacity:1 !important; }
-            .see-status { color:#a9bac9; margin:8px 0; }
+            /* Use the market theme without depending on Steam's generated class names. */
+            .see-modern-market {
+                --see-row:var(--color-dull-6, #23262e);
+                --see-control:var(--color-dull-8, #3d4450);
+                --see-text:var(--color-text-body-body, #acb2b8);
+                --see-muted:var(--color-text-body-description, #9a9fa5);
+                --see-title:var(--color-text-body-title, #f1f2f3);
+                container-type:inline-size;
+                box-sizing:border-box;
+                width:100%;
+                min-width:0;
+                color-scheme:dark;
+                color:var(--see-text);
+                font-family:inherit;
+                font-size:var(--text-size-3, 13px);
+                line-height:var(--line-height-3, 17px);
+            }
+            .see-modern-market > .see-heading { margin-top:var(--spacing-3, 12px); }
+            .see-modern-market > section + section { margin-top:var(--spacing-5, 24px); }
+            .see-modern-market .see-visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+            .see-heading, .see-toolbar, .see-summary { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+            .see-heading { gap:4px 16px; }
+            .see-modern-market .see-heading h3 { font:inherit; font-size:var(--text-size-4, 15px); line-height:var(--line-height-4, 20px); font-weight:500; color:var(--see-title); margin:0; }
+            .see-totals { display:flex; flex-wrap:wrap; gap:4px 16px; font-variant-numeric:tabular-nums; }
+            .see-totals div:last-child:not(:first-child) { color:var(--see-title); }
+            .see-summary { justify-content:space-between; gap:4px 12px; margin-bottom:4px; }
+            .see-modern-market .see-status { color:var(--see-muted); margin:0; overflow-wrap:anywhere; }
+            .see-modern-market .see-status:empty { display:none; }
+            .see-modern-market .see-status[role=status] { margin-top:8px; }
             .see-status button { margin-left:8px; }
-            .see-totals { padding:10px; border:1px solid #344554; background:#192a39; font-variant-numeric:tabular-nums; }
+
+            .see-modern-market button, .see-modern-market input {
+                box-sizing:border-box;
+                margin:0;
+                font:inherit;
+                color:var(--see-title);
+                height:30px;
+                padding:0 12px;
+                border:0;
+                border-radius:2px;
+                background:var(--see-control);
+            }
+            .see-modern-market button { cursor:pointer; transition:background-color .15s, color .15s; }
+            .see-modern-market button:hover:not(:disabled) { background:var(--color-dull-9, #48505e); color:white; }
+            .see-modern-market button:disabled { opacity:.5; cursor:default; }
+            .see-modern-market input { background:var(--color-dull-2, #0e141b); box-shadow:inset 0 0 0 1px var(--see-control); }
+            .see-modern-market input::placeholder { color:var(--see-muted); }
+            .see-modern-market input[type=search] { flex:1 1 230px; min-width:0; }
+            .see-modern-market input[type=number] { width:76px; }
+            .see-modern-market input[type=checkbox] { width:16px; height:16px; display:block; padding:0; box-shadow:none; accent-color:var(--color-green-9, #a1bf07); cursor:pointer; }
+            .see-modern-market :is(button, input, a):focus-visible { outline:2px solid var(--color-blue-10, #56abff); outline-offset:2px; }
+            .see-modern-market .see-heading button, .see-orders th button { height:auto; padding:0; background:none; color:inherit; }
+            .see-modern-market .see-heading button { margin-inline-start:auto; color:var(--see-title); }
+            .see-modern-market .see-heading button:hover:not(:disabled), .see-modern-market th button:hover:not(:disabled) { background:none; text-decoration:underline; }
+
+            .see-table-wrap { overflow-x:auto; }
+            .see-table { width:100%; border-collapse:separate; border-spacing:0; text-align:start; color:inherit; font:inherit; }
+            .see-table th, .see-table td { vertical-align:middle; padding:8px 16px; text-align:start; }
+            .see-table th { white-space:nowrap; font-weight:400; padding-block:4px 0; }
+            .see-table tbody tr { background-color:var(--see-row); }
+            .see-table tbody tr:hover { background-color:var(--color-dull-7, #2d323d); }
+            .see-table td[colspan] { text-align:center; padding:20px; }
+            .see-table .see-item { width:100%; max-width:0; min-width:200px; }
+            .see-item-content { display:flex; align-items:center; gap:var(--spacing-3, 12px); min-height:44px; }
+            .see-item-image { display:block; width:44px; height:44px; flex:none; object-fit:contain; }
+            .see-item-text { min-width:0; }
+            .see-item-text a { color:var(--color-text-body-subtitle, #d6d9dc); font-size:var(--text-size-4, 15px); line-height:var(--line-height-4, 20px); font-weight:var(--font-weight-heavy, 700); text-decoration:none; overflow-wrap:anywhere; }
+            .see-item-text a:hover { text-decoration:underline; }
+            .see-item-text small { display:block; color:var(--see-muted); font:inherit; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+
+            .see-orders { border-spacing:0 var(--spacing-2, 8px); }
+            .see-orders :is(th, td):first-child:not([colspan]) { padding-inline:12px 0; }
+            .see-orders :is(th, td):last-child:not([colspan]) { padding-inline-end:12px; }
+            .see-orders th[aria-sort=ascending] button::after { content:' ▲'; }
+            .see-orders th[aria-sort=descending] button::after { content:' ▼'; }
+            .see-orders th[aria-sort]:not([aria-sort=none]) button { color:var(--see-title); }
+            .see-orders tbody tr {
+                --see-border:color-mix(in srgb, var(--see-item-color, #505050) 40%, transparent);
+                background-image:radial-gradient(120px 80% at -75px 50%, var(--see-border), transparent);
+                outline:1px solid var(--see-border);
+                outline-offset:-1px;
+                transition:background-color .15s, outline-color .15s;
+            }
+            .see-orders tbody tr:is(:hover, :focus-within) { outline-color:var(--see-item-color, #505050); }
+            .see-orders tbody tr:has(:checked) { background-color:color-mix(in srgb, var(--color-green-9, #a1bf07) 9%, var(--see-row)); outline-color:var(--color-green-11, #9dc473); }
+            .see-table td[data-label] { white-space:nowrap; }
+            .see-orders .see-ask { font-weight:var(--font-weight-heavy, 700); }
+            .see-ask small { color:var(--see-text); margin-inline-start:4px; font-size:inherit; font-weight:400; }
+            .see-orders [data-see-price-rating=overpriced] { color:#ff9592; }
+            .see-orders [data-see-price-rating=underpriced] { color:#f5e147; }
+            .see-orders [data-see-price-rating=fair] { color:#9dc473; }
+            .see-orders [data-see-price-rating=unchecked] { color:#70b8ff; }
+            .see-orders [data-see-price-rating=unavailable] { color:#9a9fa5; }
+            .see-modern-market .see-row-action { display:grid; place-items:center; width:30px; padding:0; color:white; }
+            .see-row-action::before { content:''; width:14px; height:14px; background:currentColor; }
+            .see-modify::before { clip-path:polygon(7% 72%, 66% 13%, 87% 34%, 28% 93%, 7% 93%, 7% 72%, 73% 6%, 81% 0, 100% 19%, 94% 27%, 73% 6%); }
+            .see-cancel::before { clip-path:polygon(20% 9%, 50% 39%, 80% 9%, 91% 20%, 61% 50%, 91% 80%, 80% 91%, 50% 61%, 20% 91%, 9% 80%, 39% 50%, 9% 20%); }
+
+            .see-history tr + tr td { border-top:1px solid var(--see-control); }
+            .see-history td:first-child { padding-inline-start:12px; }
+            .see-history td:last-child { padding-inline-end:24px; }
+            .see-history td:not(.see-item) { white-space:nowrap; }
+            .see-history td[data-label]::before { content:attr(data-label); }
+            .see-history td[data-label]::before, .see-history td > span { display:block; color:var(--see-muted); }
+            .see-history .see-item-content::before { font-size:22px; font-weight:500; width:16px; margin-inline-end:20px; flex:none; }
+            .see-purchased .see-item-content::before { content:'+'; color:var(--color-green-9, #a1bf07); }
+            .see-sold .see-item-content::before { content:'−'; color:var(--color-red-9, #e5484d); }
+            .see-history-search label { display:flex; flex-direction:column; gap:4px; }
+            .see-history-search label:first-child { flex:1 1 230px; min-width:0; }
+            .see-history-search label input[type=search] { flex:none; }
+            .see-history-search button { align-self:end; }
+            .see-history-pagination { margin-top:12px; }
+            .see-history-pagination button { min-width:30px; padding:0 8px; }
+            .see-history-pagination span:last-child { margin-inline-start:auto; }
+            .see-modern-market .see-history-pagination [aria-current=page] { background:var(--color-dull-10, #67707b); color:white; opacity:1; font-weight:700; }
+
+            /* Item pages can be much narrower than the viewport. Keep the sort buttons
+               above the rows and repeat their labels beside the values on small screens. */
+            @container (max-width: 800px) {
+                .see-heading .see-totals { order:1; width:100%; }
+                .see-modern-market .see-toolbar > input[type=search] { flex-basis:100%; }
+                .see-history-search label:first-child { flex-basis:100%; }
+                :is(.see-orders, .see-history), .see-orders thead, .see-history tbody { display:block; }
+                .see-orders thead tr { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; padding:12px; }
+                .see-orders thead th, .see-orders thead th:first-child:not([colspan]) { padding:0; }
+                .see-orders thead th:last-child { position:absolute; }
+                .see-orders tbody { display:grid; gap:8px; }
+                .see-table:is(.see-orders, .see-history) tbody tr { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; padding:10px 12px; }
+                .see-table:is(.see-orders, .see-history) tbody tr td:not([colspan]) { padding:0; white-space:normal; overflow-wrap:anywhere; }
+                .see-table .see-item, .see-table td[colspan] { grid-column:1 / -1; width:auto; min-width:0; max-width:none; }
+                .see-item-text small { white-space:normal; }
+                .see-orders .see-item { grid-row:1; margin-inline:28px 40px; }
+                .see-orders tbody td:first-child:not([colspan]) { grid-area:1 / 1; align-self:center; justify-self:start; }
+                .see-orders tbody td:last-child:not([colspan]) { grid-area:1 / 3; align-self:center; justify-self:end; }
+                .see-orders td[data-label]::before { content:attr(data-label); display:block; color:var(--see-muted); font-weight:400; }
+                .see-history tr + tr { border-top:1px solid var(--see-control); }
+                .see-history tr + tr td { border:0; }
+                .see-history .see-item-content::before { margin:0; }
+            }
+            @container (max-width: 560px) {
+                .see-order-controls { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); }
+                .see-order-controls button { height:auto; min-height:30px; padding:4px 8px; }
+                .see-order-controls input { grid-column:1 / -1; }
+                .see-ask small { display:block; margin:0; }
+            }
             [data-see-book-summary-hidden] { display:none !important; }
             [data-see-book-controls] button { all:unset; display:block; box-sizing:border-box; width:100%; color:inherit; font:inherit; text-align:center; cursor:pointer; }
             [data-see-book-controls] button:disabled { cursor:default; }
             [data-see-book-controls] button:focus-visible { outline:1px solid currentColor; outline-offset:2px; }
-            .see-market-dialog { color:#e8edf2; background:#192a39; border:1px solid #526779; border-radius:6px; max-width:560px; padding:24px; }
+            .see-market-dialog { color:var(--see-title); background:var(--color-dull-4, #171d25); border:1px solid var(--see-control); border-radius:4px; max-width:560px; padding:24px; }
             .see-market-dialog::backdrop { background:#000a; }
             .see-reprice-dialog { max-width:min(1100px, 90vw); max-height:85vh; }
             .see-market-dialog input { display:block; width:150px !important; margin-top:8px; }
-            .see-history-search label { display:flex; flex-direction:column; gap:4px; }
-            .see-history-search label:first-child { flex:1; min-width:220px; }
-            .see-history-search input[type=date] { min-width:145px; }
-            .see-history-search button { align-self:end; }
+            .see-reprice-dialog .see-table { border-spacing:0 4px; }
+            .see-reprice-dialog .see-table td:not(:first-child, :last-child) { white-space:nowrap; }
+            .see-reprice-dialog .see-toolbar { margin:12px 0 0; }
         `);
         const observer = new MutationObserver(records => {
             if (records.every(record => record.target.nodeType === 1 && record.target.closest('.see-modern-market, #see-market-settings, .see-settings-dialog, [data-see-book-extra], [data-see-book-controls]'))) {
