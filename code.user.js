@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.8.15
+// @version            7.8.16
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -186,6 +186,8 @@
                 'Steam 社区物品',
                 'Предметы сообщества Steam'
             ],
+            '{p0} (Steam Community Items)': ['{p0}（Steam 社区物品）', '{p0} (предметы сообщества Steam)'],
+            'App {p0}': ['应用 {p0}', 'Приложение {p0}'],
             Purchased: [
                 '已购入',
                 'Куплено'
@@ -526,17 +528,17 @@
                 '价格',
                 'Цена'
             ],
-            'Item name': [
-                '物品名称',
-                'Название предмета'
+            'Item or game name': [
+                '物品或游戏名称',
+                'Название предмета или игры'
             ],
-            'Search history by item name': [
-                '按物品名称搜索历史记录',
-                'Поиск в истории по названию предмета'
+            'Search history by item or game name': [
+                '按物品或游戏名称搜索历史记录',
+                'Поиск в истории по названию предмета или игры'
             ],
-            'Enter all or part of an item name': [
-                '输入完整或部分物品名称',
-                'Введите название предмета или его часть'
+            'Enter all or part of an item or game name': [
+                '输入完整或部分物品或游戏名称',
+                'Введите название предмета или игры либо его часть'
             ],
             'From date': [
                 '起始日期',
@@ -558,9 +560,9 @@
                 '清除搜索',
                 'Очистить поиск'
             ],
-            'Search by item name, transaction date, or both. Dates use your local time; the end date is included.': [
-                '可按物品名称、交易日期或两者组合搜索。日期使用本地时间，并包含结束日期当天。',
-                'Поиск по названию предмета, дате операции или обоим условиям. Используется местное время; конечная дата включается целиком.'
+            'Search by item or game name, transaction date, or both. Dates use your local time; the end date is included.': [
+                '可按物品或游戏名称、交易日期或两者组合搜索。日期使用本地时间，并包含结束日期当天。',
+                'Поиск по названию предмета или игры, дате операции или обоим условиям. Используется местное время; конечная дата включается целиком.'
             ],
             'Stop search': [
                 '停止搜索',
@@ -582,9 +584,9 @@
                 'Steam 未返回完整交易时间，无法继续按日期搜索。',
                 'Steam не вернул полные даты операций. Поиск по датам не может быть продолжен.'
             ],
-            'Enter an item name, a start date or an end date.': [
-                '请输入物品名称，或设置起始日期、结束日期。',
-                'Введите название предмета, дату начала или дату окончания.'
+            'Enter an item or game name, a start date or an end date.': [
+                '请输入物品或游戏名称，或设置起始日期、结束日期。',
+                'Введите название предмета или игры, дату начала или дату окончания.'
             ],
             'Choose a valid date range with the start date on or before the end date.': [
                 '请选择有效的日期范围，起始日期不能晚于结束日期。',
@@ -1079,6 +1081,10 @@
         const walletCurrency = seed.queries.find(q => q.queryKey[0] === 'CurrentUserWalletDetails')?.state.data?.currency_code || null;
         const sourceLocale = document.documentElement.lang || navigator.language || locale;
         const pendingModifyKey = 'see-market-pending-modify';
+        const appNames = new Map([[753, t('Steam Community Items')]]);
+        const appRequests = new Map();
+        const appController = new AbortController();
+        let appQueue = Promise.resolve();
         let legacyMonths;
         let view;
         let suppressedPath;
@@ -1094,6 +1100,98 @@
             } catch {
                 return { queries: [] };
             }
+        }
+
+        function rememberAppNames() {
+            for (const query of readMarketSeed().queries) {
+                const match = query.queryKey?.[0] === 'StoreItem' && /^app_(\d+)$/.exec(query.queryKey[1]);
+                const name = query.state?.data?.name;
+                if (match && typeof name === 'string' && name.trim()) {
+                    appNames.set(Number(match[1]), name.trim());
+                }
+            }
+        }
+
+        function gameTag(description) {
+            return description.tags?.find(tag => tag.category === 'Game');
+        }
+
+        function gameAppID(description) {
+            const appid = Number(description.appid);
+            const feeApp = Number(description.market_fee_app || gameTag(description)?.internal_name?.match(/^app_(\d+)$/)?.[1]);
+            return appid === 753 && Number.isSafeInteger(feeApp) && feeApp > 0 ? feeApp : appid;
+        }
+
+        function gameName(description, fallback = '') {
+            const appid = Number(description.appid);
+            const game = gameAppID(description);
+            const tag = gameTag(description)?.localized_tag_name;
+            const name = tag || appNames.get(game);
+            if (appid === 753 && game !== 753 && name) {
+                return t('{p0} (Steam Community Items)', { p0: name });
+            }
+            return name || fallback || appNames.get(appid) || (Number.isSafeInteger(appid) && appid > 0 ? t('App {p0}', { p0: appid }) : '');
+        }
+
+        function requestAppNames(ids) {
+            const missing = ids.filter(id => !appNames.has(id) && !appRequests.has(id));
+            for (let start = 0; start < missing.length; start += 50) {
+                const batch = missing.slice(start, start + 50);
+                const request = appQueue.then(async () => {
+                    appController.signal.throwIfAborted();
+                    const context = marketLoaderData().find(data => data.storeBrowseContext)?.storeBrowseContext;
+                    const params = new URLSearchParams({ input_json: JSON.stringify({
+                        ids: batch.map(appid => ({ appid })),
+                        context: { language: context?.language || (locale === 'zh-CN' ? 'schinese' : locale === 'ru-RU' ? 'russian' : 'english'), country_code: context?.country_code || 'US' },
+                        data_request: {}
+                    }) });
+                    // This is Steam's public, CORS-enabled metadata API; no account token or cookies.
+                    const response = await fetch(`https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?${params}`, {
+                        credentials: 'omit', signal: AbortSignal.any([appController.signal, AbortSignal.timeout(30000)])
+                    });
+                    if (!response.ok) {
+                        return;
+                    }
+                    const data = await response.json();
+                    for (const app of data.response?.store_items || []) {
+                        const id = Number(app.appid);
+                        if (batch.includes(id) && app.success === 1 && typeof app.name === 'string' && app.name.trim()) {
+                            appNames.set(id, app.name.trim());
+                        }
+                    }
+                }).catch(() => {}); // Metadata failure must not disable orders, prices or history.
+                batch.forEach(id => appRequests.set(id, request));
+                appQueue = request;
+            }
+            return Promise.all(ids.map(id => appRequests.get(id)));
+        }
+
+        async function updateRowGames(rows, signal) {
+            if (signal.aborted) {
+                return false;
+            }
+            const ids = [...new Set(rows.filter(row => !gameTag(row.description)?.localized_tag_name).map(row => gameAppID(row.description)))]
+                .filter(id => Number.isSafeInteger(id) && id > 0 && !appNames.has(id));
+            if (ids.length) {
+                let abort;
+                await Promise.race([requestAppNames(ids), new Promise(resolve => {
+                    abort = () => resolve();
+                    signal.addEventListener('abort', abort, { once: true });
+                })]);
+                signal.removeEventListener('abort', abort);
+            }
+            if (signal.aborted) {
+                return false;
+            }
+            let changed = false;
+            for (const row of rows) {
+                const name = gameName(row.description, row.gameFallback);
+                if (row.game !== name) {
+                    row.game = name;
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         function element(tag, text, className) {
@@ -1211,7 +1309,7 @@
                 nativeOffset,
                 name: description.market_name || description.name || data.hash_name,
                 type: description.type || '',
-                game: description.tags?.find(t => t.category === 'Game')?.localized_tag_name || (Number(description.appid) === 753 ? t('Steam Community Items') : ''),
+                game: gameName(description),
                 description,
                 href: itemURL(description),
                 image: itemImage(description),
@@ -1252,11 +1350,14 @@
                 const description = descriptions.get(node.id) || descriptions.get(node.id.replace('mybuyorder_', 'mbuyorder_')) || {};
                 const dates = node.querySelectorAll('.market_listing_listed_date.can_combine');
                 const href = link?.getAttribute('href') || itemURL(description);
+                description.appid ||= Number(new URL(href, location.origin).pathname.split('/')[3]);
+                const gameFallback = node.querySelector('.market_listing_game_name')?.textContent.trim() || '';
                 const row = {
                     id,
                     name: name?.textContent.trim() || '',
                     type: description.type || node.querySelector('.market_listing_game_name')?.textContent.trim() || '',
-                    game: description.tags?.find(t => t.category === 'Game')?.localized_tag_name || (Number(description.appid || new URL(href, location.origin).pathname.split('/')[3]) === 753 ? t('Steam Community Items') : ''),
+                    game: gameName(description, gameFallback),
+                    gameFallback,
                     description,
                     href,
                     image: itemImage(description, node.querySelector('.market_listing_item_img')?.getAttribute('src')),
@@ -1556,6 +1657,11 @@
             state.count.textContent = t('Showing {p0} / {p1} items · {p2} selected', { p0: rows.length, p1: state.rows.length, p2: state.selected.size });
             state.status.textContent = state.loading ? t('Loading items… {p0} loaded.', { p0: state.rows.length }) : state.notice || '';
             updateSelection(state);
+            updateRowGames(state.rows, state.controller.signal).then(changed => {
+                if (changed && !state.controller.signal.aborted && !state.busy) {
+                    renderOrders(state);
+                }
+            });
         }
 
         function itemCell(row) {
@@ -2364,8 +2470,8 @@
                 form.append(label);
                 return input;
             };
-            state.historyName = field(t('Item name'), 'search', t('Search history by item name'));
-            state.historyName.placeholder = t('Enter all or part of an item name');
+            state.historyName = field(t('Item or game name'), 'search', t('Search history by item or game name'));
+            state.historyName.placeholder = t('Enter all or part of an item or game name');
             state.historyFrom = field(t('From date'), 'date', t('From date'));
             state.historyTo = field(t('To date'), 'date', t('To date'));
             state.historySearchButton = button(t('Start search'), () => {
@@ -2390,7 +2496,7 @@
                 event.preventDefault();
                 state.historySearchButton.click();
             });
-            state.host.append(form, element('p', t('Search by item name, transaction date, or both. Dates use your local time; the end date is included.'), 'see-status'));
+            state.host.append(form, element('p', t('Search by item or game name, transaction date, or both. Dates use your local time; the end date is included.'), 'see-status'));
         }
 
         function syncHistorySearch(state) {
@@ -2461,7 +2567,7 @@
             return {
                 name: description.market_name || description.name || '',
                 type: description.type || '',
-                game: description.tags?.find(tag => tag.category === 'Game')?.localized_tag_name || (Number(description.appid) === 753 ? t('Steam Community Items') : ''),
+                game: gameName(description),
                 description,
                 href: itemURL(description),
                 image: itemImage(description),
@@ -2477,11 +2583,18 @@
                 return;
             }
             state.historyRenderedRows = [...rows];
+            const rendered = state.historyRenderedRows;
             state.body.replaceChildren();
             rows.forEach(row => {
                 const tr = element('tr');
                 tr.append(itemCell(row), ...[row.dateText, row.actedText, row.priceText, row.action].map(text => element('td', text)));
                 state.body.append(tr);
+            });
+            updateRowGames(rows, state.controller.signal).then(changed => {
+                if (changed && !state.controller.signal.aborted && state.historyRenderedRows === rendered) {
+                    state.historyRenderedRows = null;
+                    historyRows(state, rows);
+                }
             });
             if (!rows.length) {
                 const cell = element('td', state.searchResults == null ? t('No market history.') : t('No matching records found.'));
@@ -2554,7 +2667,7 @@
             const from = state.historyFrom.value;
             const to = state.historyTo.value;
             if (!name && !from && !to) {
-                state.status.textContent = t('Enter an item name, a start date or an end date.');
+                state.status.textContent = t('Enter an item or game name, a start date or an end date.');
                 return;
             }
             const since = from ? new Date(`${from}T00:00:00`).getTime() : null;
@@ -2575,7 +2688,7 @@
             showHistoryResults(state);
             state.status.textContent = t('Starting search…');
             try {
-                const matchesName = row => row.name.normalize('NFKC').toLocaleLowerCase(locale).includes(name);
+                const matchesName = row => `${row.name} ${row.game}`.normalize('NFKC').toLocaleLowerCase(locale).includes(name);
                 const update = () => {
                     if (state.controller.signal.aborted || run.controller.signal.aborted) {
                         return;
@@ -2594,15 +2707,16 @@
                 for (let page = first; last == null || page < last; page++) {
                     const batch = since == null && until == null ? await historyBatch(state, run, page) : await historySearchPage(state, run, page);
                     run.controller.signal.throwIfAborted();
+                    const rows = [];
                     for (const event of batch.events) {
                         const time = Number(event.time_event);
                         if ((since == null || time >= since) && (until == null || time < until)) {
-                            const row = historyEventRow(event);
-                            if (matchesName(row)) {
-                                state.searchResults.push(row);
-                            }
+                            rows.push(historyEventRow(event));
                         }
                     }
+                    await updateRowGames(rows, run.controller.signal);
+                    run.controller.signal.throwIfAborted();
+                    state.searchResults.push(...rows.filter(matchesName));
                     run.scanned += batch.events.length;
                     update();
                     if (!batch.more) {
@@ -2975,6 +3089,7 @@
                 return;
             }
             cleanup();
+            rememberAppNames();
             const itemPath = path.match(/^\/market\/listings\/(\d+)\/([^/]+)(?:\/[^/]+)?$/);
             if (itemPath && suppressedPath !== path) {
                 mountItemPage(path, Number(itemPath[1]), decodeURIComponent(itemPath[2]));
@@ -3460,6 +3575,7 @@
                 return;
             }
             cleanup();
+            appController.abort();
             settingsBar?.remove();
             document.querySelector('.see-settings-dialog')?.remove();
             observer.disconnect();

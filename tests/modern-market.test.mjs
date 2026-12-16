@@ -118,6 +118,20 @@ function historyEvent(id, time, name = `History item ${id}`) {
     };
 }
 
+function gameItem(id, appid, feeApp) {
+    const item = entry(String(id));
+    Object.assign(item.description, { appid, tags: [], ...(feeApp ? { market_fee_app: feeApp } : {}) });
+    return item;
+}
+
+function appQuery(appid, name) {
+    return { queryKey: ['StoreItem', `app_${appid}`, 'default_info'], state: { data: { appid, name } } };
+}
+
+function appResponse(names) {
+    return response({ response: { store_items: Object.entries(names).map(([appid, name]) => ({ appid: Number(appid), name, success: 1 })) } });
+}
+
 function historyService(events, firstCount = 50) {
     return url => {
         assert.equal(url.pathname, '/market/actions');
@@ -130,8 +144,8 @@ function historyService(events, firstCount = 50) {
 }
 
 async function searchHistory(app, { name = '', from = '', to = '' } = {}) {
-    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item name"]').disabled);
-    for (const [label, value] of [['Search history by item name', name], ['From date', from], ['To date', to]]) {
+    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
+    for (const [label, value] of [['Search history by item or game name', name], ['From date', from], ['To date', to]]) {
         app.document.querySelector(`[aria-label="${label}"]`).value = value;
     }
     app.click('Start search');
@@ -260,6 +274,152 @@ test('SSR pages initialize without legacy Steam globals; compact rows retain all
     app.click('Modify');
     assert.deepEqual(native.opened, ['9007199254740993123']);
     assert.equal(app.document.querySelector('#see-modern-market dialog'), null);
+});
+
+test('all three tables use native app metadata without Game tags and filter by the displayed game name', async t => {
+    const names = { 570: 'Dota 2', 730: 'Counter-Strike 2', 322330: 'Don\'t Starve Together', 1256670: 'Library Of Ruina' };
+    const items = [gameItem(1, 570), gameItem(2, 730), gameItem(3, 322330), gameItem(4, 753, 1256670)];
+    for (const kind of ['activelistings', 'buyorders', 'history']) {
+        const records = kind === 'history' ? items.map((item, i) => ({ ...historyEvent(i, Date.now()), description: item.description })) : items;
+        const app = boot(t, kind, [pagedQuery(kind, records), ...Object.entries(names).map(([id, name]) => appQuery(id, name))]);
+        await waitFor(() => app.document.querySelectorAll('tbody a').length === 4);
+        assert.deepEqual([...app.document.querySelectorAll('tbody .see-item small')].map(node => node.textContent.split(' · ')[0]), [
+            'Dota 2', 'Counter-Strike 2', 'Don\'t Starve Together', 'Library Of Ruina (Steam Community Items)'
+        ]);
+        if (kind === 'history') {
+            await searchHistory(app, { name: 'don\'t starve together' });
+            await waitFor(() => searchComplete(app));
+            assert.equal(app.document.querySelector('tbody a').textContent, 'Item 3');
+        } else {
+            for (const [name, id] of [['Dota 2', '1'], ['counter-strike 2', '2'], ['don\'t starve together', '3'], ['Library Of Ruina', '4']]) {
+                app.search(name);
+                assert.deepEqual(app.rows().map(row => row.dataset.id), [id]);
+            }
+        }
+        assert.equal(app.calls.length, 0, 'Seeded names must not require additional network requests');
+    }
+});
+
+test('public game metadata is batched and shared by home tables; late names refresh active filters and preserve selection', async t => {
+    let finish;
+    const items = [gameItem(1, 322330), gameItem(2, 322330), gameItem(3, 730)];
+    const app = boot(t, '', [pagedQuery('activelistings', items), pagedQuery('buyorders', items)], (url, options) => {
+        assert.equal(url.origin, 'https://api.steampowered.com');
+        assert.equal(url.pathname, '/IStoreBrowseService/GetItems/v1/');
+        const payload = JSON.parse(url.searchParams.get('input_json'));
+        assert.deepEqual(payload, { ids: [{ appid: 322330 }, { appid: 730 }], context: { language: 'english', country_code: 'HK' }, data_request: {} });
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.headers, undefined);
+        return new Promise(resolve => {
+            finish = resolve;
+        });
+    }, 'en-US', { html: homeOrdersHTML(), loaderData: [{ storeBrowseContext: { language: 'english', country_code: 'HK' } }] });
+    await waitFor(() => finish);
+    const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
+    panelClick(sell, 'Select All');
+    const input = sell.querySelector('input[type=search]');
+    input.value = 'Don\'t Starve Together';
+    input.dispatchEvent(new app.window.Event('input'));
+    assert.equal(sell.querySelectorAll('tbody tr[data-id]').length, 0);
+    finish(appResponse({ 322330: 'Don\'t Starve Together', 730: 'Counter-Strike 2' }));
+    await waitFor(() => sell.querySelectorAll('tbody tr[data-id]').length === 2);
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 2);
+    assert.match(app.document.querySelector('[data-see-order-kind=buyorders] tbody small').textContent, /Don't Starve Together/);
+    assert.equal(app.calls.length, 1);
+});
+
+test('unseeded game metadata uses sequential batches of at most fifty and falls back to the detected language', async t => {
+    const items = Array.from({ length: 55 }, (_, i) => gameItem(i, 1000 + i));
+    let pending = 0;
+    const app = boot(t, 'activelistings', [query('activelistings', items)], async (url, options) => {
+        assert.equal(++pending, 1);
+        const payload = JSON.parse(url.searchParams.get('input_json'));
+        assert.ok(payload.ids.length <= 50);
+        assert.deepEqual(payload.context, { language: 'schinese', country_code: 'US' });
+        assert.equal(options.credentials, 'omit');
+        await new Promise(resolve => setTimeout(resolve, 5));
+        pending--;
+        return appResponse(Object.fromEntries(payload.ids.map(({ appid }) => [appid, `Game ${appid}`])));
+    }, 'en-US', { ssrLanguage: 'schinese' });
+    await waitFor(() => app.rows().every(row => row.querySelector('small').textContent.startsWith('Game ')));
+    assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url).searchParams.get('input_json')).ids.length), [50, 5]);
+});
+
+test('history game search resolves missing metadata for later pages before matching records', async t => {
+    const events = Array.from({ length: 51 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    events[50].description = gameItem(51, 322330).description;
+    const service = pagedService('history', events);
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 50), events.length)], (url, options) =>
+        url.origin === 'https://api.steampowered.com' ? appResponse({ 322330: 'Don\'t Starve Together' }) : service(url, options));
+    await searchHistory(app, { name: 'starve together' });
+    await waitFor(() => searchComplete(app));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 1);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'Item 51');
+    assert.match(app.document.querySelector('tbody small').textContent, /Don't Starve Together/);
+    assert.equal(app.calls.filter(call => call.url.startsWith('https://api.steampowered.com')).length, 1);
+});
+
+test('history metadata arriving after navigation cannot replace the currently selected page', async t => {
+    const events = Array.from({ length: 51 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    events[0].description = gameItem(1, 322330).description;
+    let finish;
+    const service = pagedService('history', events);
+    const app = boot(t, 'history', [pagedQuery('history', events.slice(0, 50), events.length)], (url, options) =>
+        url.origin === 'https://api.steampowered.com' ? new Promise(resolve => {
+            finish = resolve;
+        }) : service(url, options));
+    await waitFor(() => finish);
+    app.click('2');
+    await waitFor(() => app.document.querySelector('tbody a')?.textContent === 'History item 50');
+    finish(appResponse({ 322330: 'Don\'t Starve Together' }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 1);
+    assert.equal(app.document.querySelector('tbody a').textContent, 'History item 50');
+    assert.equal(app.document.querySelector('[aria-current=page]').textContent, '2');
+});
+
+test('history search stops immediately while shared game metadata remains pending', async t => {
+    let finish;
+    const event = { ...historyEvent(1, Date.now()), description: gameItem(1, 322330).description };
+    const app = boot(t, 'history', [pagedQuery('history', [event])], () => new Promise(resolve => {
+        finish = resolve;
+    }));
+    await waitFor(() => finish);
+    await searchHistory(app, { name: 'starve' });
+    await waitFor(() => [...app.document.querySelectorAll('button')].some(button => button.textContent === 'Stop search'));
+    app.click('Stop search');
+    await waitFor(() => app.document.querySelector('[role=status]').textContent.startsWith('Search stopped.'));
+    assert.ok(!app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
+    finish(appResponse({ 322330: 'Don\'t Starve Together' }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(app.document.querySelectorAll('tbody a').length, 0);
+    assert.equal(app.calls.length, 1);
+});
+
+test('metadata failures preserve usable order tables and do not trigger a request loop', async t => {
+    for (const failure of [() => response({}, 429), () => response({ response: {} }), () => {
+        throw new Error('network unavailable');
+    }]) {
+        const app = boot(t, 'activelistings', [pagedQuery('activelistings', [gameItem(1, 322330)])], failure);
+        await waitFor(() => app.calls.length === 1);
+        app.click('Select All');
+        app.search('Item');
+        app.search('');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(app.rows().length, 1);
+        assert.match(app.rows()[0].querySelector('small').textContent, /App 322330/);
+        assert.ok(app.rows()[0].querySelector('input').checked);
+        assert.equal(app.calls.length, 1);
+        assert.equal([...app.document.querySelectorAll('button')].find(button => button.textContent === 'Remove selected').disabled, false);
+    }
+});
+
+test('community game labels use the detected UI language while preserving official game names', t => {
+    for (const [language, suffix] of [['english', 'Library Of Ruina (Steam Community Items)'], ['schinese', 'Library Of Ruina（Steam 社区物品）'], ['russian', 'Library Of Ruina (предметы сообщества Steam)']]) {
+        const app = boot(t, 'activelistings', [pagedQuery('activelistings', [gameItem(1, 753, 1256670)]), appQuery(1256670, 'Library Of Ruina')], undefined, 'en-US', { ssrLanguage: language });
+        assert.match(app.document.querySelector('tbody small').textContent, new RegExp(suffix.replace(/[()]/g, '\\$&')));
+        assert.equal(app.calls.length, 0);
+    }
 });
 
 test('current paginated SSR and rgItems/cTotal load complete sell listings and buy orders', async t => {
@@ -1078,7 +1238,7 @@ test('date-only history search uses binary page lookup and exact full timestamps
     const events = Array.from({ length: 8192 }, (_, i) => historyEvent(i, base - i * 3600000));
     const app = boot(t, 'history', [], historyService(events));
     await waitFor(() => app.document.querySelector('tbody a'));
-    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item name"]').disabled);
+    await waitFor(() => !app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
     const before = app.calls.length;
     await searchHistory(app, { from: '2026-03-01', to: '2026-03-02' });
     await waitFor(() => searchComplete(app));
@@ -1154,7 +1314,7 @@ test('history search rejects empty criteria and reversed dates before sending re
     await waitFor(() => app.document.querySelector('tbody a'));
     const before = app.calls.length;
     await searchHistory(app);
-    assert.match(app.document.querySelector('[role=status]').textContent, /Enter an item name/);
+    assert.match(app.document.querySelector('[role=status]').textContent, /Enter an item or game name/);
     await searchHistory(app, { from: '2026-03-02', to: '2026-03-01' });
     assert.match(app.document.querySelector('[role=status]').textContent, /valid date range/);
     assert.equal(app.calls.length, before);
@@ -1179,7 +1339,7 @@ test('stopping history name search aborts the pending request and retains result
     await waitFor(() => app.document.querySelector('[role=status]').textContent.startsWith('Search stopped.'));
     assert.ok(pendingSignal.aborted);
     assert.equal(app.document.querySelector('tbody a').textContent, 'Needle');
-    assert.ok(!app.document.querySelector('[aria-label="Search history by item name"]').disabled);
+    assert.ok(!app.document.querySelector('[aria-label="Search history by item or game name"]').disabled);
     app.click('Clear search');
     await waitFor(() => app.document.querySelectorAll('tbody a').length === 50);
 });
@@ -2575,8 +2735,8 @@ test('localized market controls preserve item data and sort, filter and select c
 
 test('localized history search supports validation, progress and results without translating item names', async t => {
     for (const [language, labels] of [
-        ['schinese', { start: '开始搜索', clear: '清除搜索', name: '按物品名称搜索历史记录', from: '起始日期', invalid: '请输入物品名称', completed: '搜索完成', purchased: '已购入' }],
-        ['russian', { start: 'Начать поиск', clear: 'Очистить поиск', name: 'Поиск в истории по названию предмета', from: 'Дата начала', invalid: 'Введите название предмета', completed: 'Поиск завершён', purchased: 'Куплено' }]
+        ['schinese', { start: '开始搜索', clear: '清除搜索', name: '按物品或游戏名称搜索历史记录', from: '起始日期', invalid: '请输入物品或游戏名称', completed: '搜索完成', purchased: '已购入' }],
+        ['russian', { start: 'Начать поиск', clear: 'Очистить поиск', name: 'Поиск в истории по названию предмета или игры', from: 'Дата начала', invalid: 'Введите название предмета или игры', completed: 'Поиск завершён', purchased: 'Куплено' }]
     ]) {
         const events = [historyEvent(1, Date.UTC(2026, 10, 20), 'Select All'), historyEvent(2, Date.UTC(2026, 10, 19), 'Other')];
         const app = boot(t, 'history', [], historyService(events), 'en-US', { ssrLanguage: language });
