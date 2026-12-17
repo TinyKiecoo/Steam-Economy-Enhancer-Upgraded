@@ -27,6 +27,10 @@ function panelClick(panel, text) {
     return button;
 }
 
+function toggleOrderSelection(root) {
+    root.querySelector('.see-orders thead input[type=checkbox]').click();
+}
+
 function entry(id, price = 329, options = {}) {
     return {
         listing: {
@@ -133,13 +137,13 @@ function appResponse(names) {
     return response({ response: { store_items: Object.entries(names).map(([appid, name]) => ({ appid: Number(appid), name, success: 1 })) } });
 }
 
-function historyService(events, firstCount = 100) {
+function historyService(events, limit = 100) {
     return url => {
         assert.equal(url.pathname, '/market/actions');
         assert.equal(url.searchParams.get('q'), 'QueryMyHistory');
         const [start, count] = JSON.parse(url.searchParams.get('qp'));
-        assert.equal(count, start === 0 ? 100 : 25);
-        const end = start + (start === 0 ? firstCount : 25);
+        assert.equal(count, 100 - start % 100);
+        const end = start + Math.min(count, limit);
         return response({ data: { eResult: 1, rgEvents: events.slice(start, end), bMore: end < events.length } });
     };
 }
@@ -317,7 +321,7 @@ test('public game metadata is batched and shared by home tables; late names refr
     }, 'en-US', { html: homeOrdersHTML(), loaderData: [{ storeBrowseContext: { language: 'english', country_code: 'HK' } }] });
     await waitFor(() => finish);
     const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
-    panelClick(sell, 'Select All');
+    toggleOrderSelection(sell);
     const input = sell.querySelector('input[type=search]');
     input.value = 'Don\'t Starve Together';
     input.dispatchEvent(new app.window.Event('input'));
@@ -403,7 +407,7 @@ test('metadata failures preserve usable order tables and do not trigger a reques
     }]) {
         const app = boot(t, 'activelistings', [pagedQuery('activelistings', [gameItem(1, 322330)])], failure);
         await waitFor(() => app.calls.length === 1);
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.search('Item');
         app.search('');
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -438,7 +442,7 @@ test('current paginated SSR and rgItems/cTotal load complete sell listings and b
         await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
         assert.equal(app.rows().length, 120);
         assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp')).slice(0, 2)), [[50, 50], [100, 50]]);
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         assert.equal(app.document.querySelectorAll('tbody input:checked').length, 120);
     }
 });
@@ -547,11 +551,11 @@ test('home searches, selections and native cancellations remain scoped to their 
     }, 'en-US', { html: homeOrdersHTML(), sessionCookie: false });
     const sell = app.document.querySelector('[data-see-order-kind=activelistings]');
     const buy = app.document.querySelector('[data-see-order-kind=buyorders]');
-    panelClick(sell, 'Select All');
+    toggleOrderSelection(sell);
     const input = buy.querySelector('input[type=search]');
     input.value = 'BuyNeedle';
     input.dispatchEvent(new app.window.Event('input'));
-    panelClick(buy, 'Select All');
+    toggleOrderSelection(buy);
     assert.equal(sell.querySelectorAll('tbody input:checked').length, 2);
     assert.equal(buy.querySelectorAll('tbody input:checked').length, 1);
     panelClick(buy, 'Cancel selected');
@@ -565,6 +569,38 @@ test('home searches, selections and native cancellations remain scoped to their 
     assert.equal(app.calls.length, 1);
 });
 
+test('collapsing and expanding Steam’s home panels hides and restores the enhanced lists without losing state', async t => {
+    const app = boot(t, '', [pagedQuery('activelistings', [entry('1', 329, { name: 'Alpha' }), entry('2')]), pagedQuery('buyorders', [entry('3')])], undefined, 'en-US', { html: homeOrdersHTML() });
+    const host = app.document.querySelector('#see-modern-market');
+    const sell = host.querySelector('[data-see-order-kind=activelistings]');
+    const buy = host.querySelector('[data-see-order-kind=buyorders]');
+    const summary = app.document.querySelector('#summary');
+    const panels = [...app.document.querySelectorAll('[data-see-native-market]')];
+    assert.equal(panels.length, 2);
+    for (const section of [sell, buy]) {
+        assert.equal([...section.querySelectorAll('button')].some(button => /^(Select All|Deselect All)$/.test(button.textContent)), false);
+    }
+    app.search('Alpha');
+    toggleOrderSelection(sell);
+    toggleOrderSelection(buy);
+    // Steam removes the panels on collapse, then creates fresh nodes on expansion.
+    panels.forEach(panel => panel.remove());
+    await waitFor(() => host.hidden);
+    assert.ok(host.isConnected);
+    assert.ok(!summary.closest('[hidden]'));
+    assert.ok(!app.document.querySelector('#trending').closest('[hidden]'));
+    const replacement = app.document.createElement('div');
+    replacement.innerHTML = homeOrdersHTML();
+    summary.parentElement.append(...replacement.querySelectorAll('#native-sell-panel, #native-buy-panel'));
+    await waitFor(() => !host.hidden);
+    assert.equal(app.document.querySelector('#see-modern-market'), host);
+    assert.equal(app.document.querySelectorAll('[data-see-native-market]').length, 2);
+    assert.equal(sell.querySelector('input[type=search]').value, 'Alpha');
+    assert.equal(sell.querySelectorAll('tbody input:checked').length, 1);
+    assert.equal(buy.querySelectorAll('tbody input:checked').length, 1);
+    assert.equal(app.calls.length, 0);
+});
+
 test('home supports late native panels, preserves state on native replacement, and restores the original lists', async t => {
     const app = boot(t, '', [pagedQuery('activelistings', [entry('1')]), pagedQuery('buyorders', [entry('2')])], undefined, 'en-US', { html: '<div id="placeholder">Loading Steam panels</div>' });
     assert.equal(app.document.querySelector('#see-modern-market'), null);
@@ -572,7 +608,7 @@ test('home supports late native panels, preserves state on native replacement, a
     await waitFor(() => app.document.querySelector('[data-see-order-kind=activelistings]'));
     const host = app.document.querySelector('#see-modern-market');
     const sell = host.querySelector('[data-see-order-kind=activelistings]');
-    panelClick(sell, 'Select All');
+    toggleOrderSelection(sell);
     const native = app.document.querySelector('#native-sell-panel');
     const replacement = native.cloneNode(true);
     replacement.removeAttribute('data-see-native-market');
@@ -599,8 +635,8 @@ test('home reuses pricing settings and cached snapshots while keeping buy-order 
     assert.equal(sell.querySelector('[data-see-price-rating]').dataset.seePriceRating, 'overpriced');
     assert.equal(buy.querySelector('[data-see-price-rating]'), null);
     const reads = app.calls.length;
-    panelClick(sell, 'Select All');
-    panelClick(buy, 'Select All');
+    toggleOrderSelection(sell);
+    toggleOrderSelection(buy);
     panelClick(sell, 'Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog tbody tr')?.cells[3].textContent === 'HK$2.99');
     assert.equal(app.calls.length, reads);
@@ -653,7 +689,7 @@ test('Modify recognizes the new queryResult pager and ignores stale home navigat
 
 test('replacing a standalone native grid keeps the script state and hides the new native copy', async t => {
     const app = boot(t, 'activelistings', [pagedQuery('activelistings', [entry('1')])]);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     const host = app.document.querySelector('#see-modern-market');
     app.document.querySelector('#native').outerHTML = `<div id="replacement">${nativeListGrid('activelistings')}</div>`;
     await waitFor(() => app.document.querySelector('#replacement').hasAttribute('data-see-native-market'));
@@ -827,13 +863,13 @@ test('search covers types, games, localized and decimal prices; selection surviv
         app.search(term);
         assert.deepEqual(app.rows().map(row => row.dataset.id), ['1']);
     }
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.search('Booster Pack');
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.search('');
     app.click('Asking price');
     assert.equal(app.document.querySelectorAll('tbody input:checked').length, 2);
-    app.click('Deselect All');
+    toggleOrderSelection(app.document);
     assert.equal(app.document.querySelectorAll('tbody input:checked').length, 0);
 });
 
@@ -878,7 +914,7 @@ test('buy-order batches appear before loading completes and preserve search, sor
     assert.ok(pending.has(50));
     app.search('Group');
     app.click('Quantity');
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     assert.equal(app.document.querySelectorAll('tbody input:checked').length, 25);
     assert.ok([...app.document.querySelectorAll('button')].find(node => node.textContent === 'Cancel selected').disabled);
 
@@ -904,7 +940,7 @@ test('buy-order batches appear before loading completes and preserve search, sor
 test('already displayed buy orders survive failure of both remaining queries and compatibility fallback', async t => {
     const app = boot(t, 'buyorders', [query('buyorders', [entry('1'), entry('2')], true)], url => response({}, url.pathname === '/market/actions' ? 429 : 503));
     assert.equal(app.rows().length, 2);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     await waitFor(() => [...app.document.querySelectorAll('button')].some(node => node.textContent === 'Retry'));
     assert.equal(app.rows().length, 2);
     assert.equal(app.document.querySelectorAll('tbody input:checked').length, 2);
@@ -1001,7 +1037,7 @@ test('native cancellations do not require a readable session cookie for sell lis
         }, 'en-US', { sessionCookie: false });
         assert.doesNotMatch(app.document.cookie, /sessionid=/);
         assert.equal(app.window.g_sessionID, undefined);
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
         await waitFor(() => /Successfully cancelled|operation stopped/.test(app.document.querySelector('[role=status]').textContent));
         assert.deepEqual(app.rows().map(row => row.dataset.id), []);
@@ -1025,7 +1061,7 @@ test('single buy-order cancellation uses the native action without a session coo
 
 test('sell removal accepts native success and stops on an ambiguous response', async t => {
     const app = boot(t, 'activelistings', [query('activelistings', [entry('1'), entry('2')])], (url, options, number) => response(number === 1 ? { data: 1 } : {}));
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Remove selected');
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
     assert.deepEqual(app.rows().map(row => row.dataset.id), ['2']);
@@ -1040,7 +1076,7 @@ test('batch removal confirms hidden selections, sends exact string IDs and stops
         assert.deepEqual(JSON.parse(options.body), { m: 'CancelSellListing', mp: ['9007199254740993123'] });
         return response({ data: 2 });
     });
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.search('Visible');
     app.window.confirm = message => {
  confirmations.push(message); return false; 
@@ -1066,7 +1102,7 @@ test('successful batch removal deletes only confirmed successes and updates zero
         assert.deepEqual(JSON.parse(options.body), { m: 'CancelBuyOrder', mp: [String(app.calls.length)] });
         return response({ data: 1 });
     });
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Cancel selected');
     await waitFor(() => app.calls.length === 2 && app.rows().length === 0);
     assert.match(app.document.querySelector('.see-status').textContent, /0 \/ 0/);
@@ -1077,7 +1113,7 @@ test('native cancellation rejects failure codes, legacy success bodies and ambig
     for (const kind of ['activelistings', 'buyorders']) {
         for (const result of [{ data: 2 }, { data: 10 }, { data: 21 }, { data: null }, { data: true }, { data: { success: 1 } }, { success: 1 }, [], {}]) {
             const app = boot(t, kind, [query(kind, [entry('1'), entry('2')])], () => response(result), 'en-US', { sessionCookie: false });
-            app.click('Select All');
+            toggleOrderSelection(app.document);
             app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
             await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
             assert.deepEqual(app.rows().map(row => row.dataset.id), ['1', '2']);
@@ -1109,7 +1145,7 @@ test('a failed cancellation stops the batch after confirmed successes without re
                 }
                 return response({}, failure);
             }, 'en-US', { sessionCookie: false });
-            app.click('Select All');
+            toggleOrderSelection(app.document);
             app.click(kind === 'buyorders' ? 'Cancel selected' : 'Remove selected');
             await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('operation stopped'));
             assert.deepEqual(app.rows().map(row => row.dataset.id), ['2', '3']);
@@ -1239,7 +1275,7 @@ test('history uses SSR rows during rate limits and never requests the removed HT
     const app = boot(t, 'history', [seed], url => {
         assert.equal(url.pathname, '/market/actions');
         assert.equal(url.searchParams.get('q'), 'QueryMyHistory');
-        assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [50, 25]);
+        assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [0, 100]);
         return response({}, 429);
     });
     await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
@@ -1283,6 +1319,44 @@ test('duplicate history pages stop loading rather than repeating transactions', 
     await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('duplicate'));
     assert.equal(app.calls.length, 2);
     assert.equal(app.document.querySelectorAll('tbody a').length, 25);
+});
+
+test('a repeated short response on the next history page cannot be counted twice', async t => {
+    const events = Array.from({ length: 100 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    const app = boot(t, 'history', [], url => {
+        const [start] = JSON.parse(url.searchParams.get('qp'));
+        const offset = start % events.length;
+        return response({ data: { eResult: 1, rgItems: events.slice(offset, offset + 50), cTotal: 200 } });
+    });
+    await waitFor(() => app.document.querySelectorAll('tbody tr').length === 100);
+    await searchHistory(app, { name: 'History item' });
+    await waitFor(() => app.document.querySelector('[role=status]').textContent.includes('duplicate'));
+    assert.equal(app.calls.length, 3);
+    assert.equal(app.document.querySelectorAll('tbody tr').length, 100);
+});
+
+test('history searches request and publish full 100-row pages, then the exact remaining count', async t => {
+    const events = Array.from({ length: 225 }, (_, i) => historyEvent(i, Date.now() - i * 1000));
+    for (const service of [pagedService('history', events), historyService(events)]) {
+        const app = boot(t, 'history', [], service);
+        await waitFor(() => !app.document.querySelector('[role=status]').textContent.startsWith('Loading'));
+        const progress = [];
+        const observer = new app.window.MutationObserver(records => {
+            for (const record of records) {
+                const match = record.addedNodes[0]?.textContent.match(/^Searching… (\d+)/);
+                if (match) {
+                    progress.push(Number(match[1]));
+                }
+            }
+        });
+        observer.observe(app.document.querySelector('[role=status]'), { childList: true });
+        await searchHistory(app, { name: 'History item' });
+        await waitFor(() => searchComplete(app));
+        observer.disconnect();
+        assert.deepEqual(progress, [100, 200, 225]);
+        assert.deepEqual(app.calls.map(call => JSON.parse(new URL(call.url, app.window.location.origin).searchParams.get('qp'))), [[0, 100], [100, 100], [200, 100]]);
+        assert.match(app.document.querySelector('[role=status]').textContent, /Checked 225 records; found 225 matches/);
+    }
 });
 
 test('history name search scans all batches and results paginate locally', async t => {
@@ -1552,7 +1626,7 @@ test('totals include quantities, separate currencies, and track hidden selection
     const totals = () => app.document.querySelector('.see-totals').textContent;
     assert.match(totals(), /HK\$10.87 buyer pays \/ HK\$9.19 you receive/);
     assert.match(totals(), /\$1.20 buyer pays \/ \$0.78 you receive/);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.search('Beta');
     assert.match(totals(), /Filtered: \$1.20/);
     assert.match(totals(), /Selected: HK\$10.87/);
@@ -1668,7 +1742,7 @@ test('repricing applies the configured offset to buyer-paid prices while colors 
         assert.equal(cell.dataset.seePriceRating, 'overpriced');
         assert.match(cell.title, /Calculated price: HK\$3.00/);
         const reads = app.calls.length;
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
         const preview = app.document.querySelector('.see-reprice-dialog');
@@ -1701,7 +1775,7 @@ test('colors and submitted reprices follow all four algorithms, including weight
         assert.equal(cell.dataset.seePriceRating, rating);
         assert.ok(cell.title.includes(`HK$${(reference / 100).toFixed(2)}`), cell.title);
         const reads = app.calls.length;
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
         const preview = app.document.querySelector('.see-reprice-dialog');
@@ -1729,7 +1803,7 @@ test('offsets apply before minimum and maximum limits, then respect wallet round
             book: { ...bookData(ask), amtMaxBuyOrder: 0 },
             ...(rounding ? { wallet: { ...walletRules, wallet_market_minimum: '10', wallet_currency_increment: '10' }, fees: { steam_fee: { fee_rate: 0.05, fee_cap: '10' }, publisher_fee: { fee_rate: 0.1, fee_cap: '20' } } } : {})
         }), 'en-US', { settings: { SETTING_PRICE_ALGORITHM: 2, SETTING_PRICE_OFFSET: offset, SETTING_MIN_MISC_PRICE: minimum, SETTING_MAX_MISC_PRICE: maximum } });
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
         assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, `HK$${(expected / 100).toFixed(2)}`);
@@ -1745,7 +1819,7 @@ test('repricing follows the low-quantity setting used by price colors', async t 
         });
         await waitFor(() => pricingDone(app));
         assert.ok(app.rows()[0].querySelector('[data-see-price-rating]').title.includes(`HK$${(reference / 100).toFixed(2)}`));
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
         assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, `HK$${((reference - 1) / 100).toFixed(2)}`);
@@ -1763,7 +1837,7 @@ test('settings changes and Refresh prices reuse or replace the history snapshot 
     app.click('Save settings');
     await waitFor(() => app.rows()[0].querySelector('[data-see-price-rating]').title.includes('HK$3.00'));
     assert.equal(app.calls.length, initial + 1);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
     assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[3].textContent, 'HK$2.99');
@@ -1781,7 +1855,7 @@ test('history-based repricing stops when its required history is unavailable', a
     for (const algorithm of [1, 4]) {
         const normal = pricingService();
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => url.pathname === '/market/pricehistory/' ? response({ success: false }) : normal(url, options), 'en-US', { settings: { SETTING_PRICE_ALGORITHM: algorithm } });
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('Could not prepare prices'));
         assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /Steam price history is unavailable/);
@@ -1873,7 +1947,7 @@ test('price checks publish each completed item, preserve selections and abort on
         }
         return normal(url, options);
     }, 'en-US', { pricing: true });
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     await waitFor(() => pending);
     assert.deepEqual(app.rows().map(row => row.querySelector('[data-see-price-rating]').dataset.seePriceRating), ['overpriced', 'unchecked']);
     assert.ok(app.rows().every(row => row.querySelector('input').checked));
@@ -1975,7 +2049,7 @@ test('market settings wait for page load and the Install Steam destination, then
 test('market settings reject reversed bounds and recalculate colors immediately using cached data', async t => {
     const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], pricingService(), 'en-US', { pricing: true });
     await waitFor(() => pricingDone(app));
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     const requests = app.calls.length;
     app.click('SEE settings');
     const modal = app.document.querySelector('.see-settings-dialog');
@@ -2022,7 +2096,7 @@ test('custom normal, foil and miscellaneous bounds constrain colors and submitte
         await waitFor(() => pricingDone(app));
         assert.deepEqual(app.rows().map(row => row.querySelector('td[title]').title.match(/HK\$[\d.]+/)[0]), ['HK$1.23', 'HK$2.34', 'HK$3.45']);
         const requests = app.calls.length;
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('3 / 3 listings ready'));
         assert.equal(app.calls.length, requests);
@@ -2039,7 +2113,7 @@ test('fee and currency rounding stay inside configured bounds, or skip an imposs
             fees: { steam_fee: { fee_rate: 0.05, fee_cap: '10' }, publisher_fee: { fee_rate: 0.1, fee_cap: '20' } },
             ask: 299
         }), 'en-US', { settings: { SETTING_MIN_NORMAL_PRICE: minimum, SETTING_MAX_NORMAL_PRICE: maximum } });
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('listings ready'));
         const preview = app.document.querySelector('.see-reprice-dialog');
@@ -2061,7 +2135,7 @@ test('200 checked listings open a price preview without any repeated reads or ex
     const requests = app.calls.length;
     const now = app.window.Date.now();
     app.window.Date.now = () => now + 20 * 60 * 1000;
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('200 / 200 listings ready'));
     assert.equal(app.calls.length, requests);
@@ -2081,7 +2155,7 @@ test('Refresh prices explicitly replaces the shared snapshot, and reopening reus
     const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 400, { type: 'Other' })])], (url, options) => pricingService({ book: bookData(ask) })(url, options), 'en-US', { pricing: true, settings: { SETTING_PRICE_ALGORITHM: 2 } });
     await waitFor(() => pricingDone(app));
     const requests = app.calls.length;
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
     assert.equal(app.calls.length, requests);
@@ -2111,7 +2185,7 @@ test('opening and cancelling a preview shares an in-flight read with the resumed
         return normal(url, options);
     }, 'en-US', { pricing: true });
     await waitFor(() => pending);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     app.click('Close');
     pending(response({ data: { success: true, data: bookData(250) } }));
@@ -2149,7 +2223,7 @@ test('failed wallet and fee reads are not repeated for every listing or preview'
         assert.equal(app.document.querySelectorAll('[data-see-price-rating=unavailable]').length, 3);
         const requests = app.calls.length;
         assert.equal(requests, failing === 'wallet' ? 1 : 2);
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('Could not prepare'));
         assert.equal(app.calls.length, requests);
@@ -2159,7 +2233,7 @@ test('failed wallet and fee reads are not repeated for every listing or preview'
 
 test('settings remain usable after leaving an unfinished repricing preview through SPA navigation', async t => {
     const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], pricingService());
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     assert.equal(app.click('SEE settings').disabled, true);
     app.window.history.pushState({}, '', '/market/');
@@ -2254,7 +2328,7 @@ test('bulk repricing previews actual fees and submits only direct native price c
         return response({ data: { eResult: 1, eUpdateResult: 1, bRequiresConfirmation: ids.length === 2 } });
     }));
     assert.equal(app.click('Reprice selected').disabled, true);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.search('Item 2');
     app.click('Reprice selected');
     await waitFor(() => !app.document.querySelector('.see-reprice-dialog button').disabled);
@@ -2282,7 +2356,7 @@ test('bulk repricing respects currency increments and fee caps and stops after a
         fees: { steam_fee: { fee_rate: 0.05, fee_cap: '10' }, publisher_fee: { fee_rate: 0.1, fee_cap: '20' } },
         ask: 299
     }));
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('3 / 3 listings ready'));
     assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /HK\$2.90HK\$2.60Ready/);
@@ -2295,7 +2369,7 @@ test('bulk repricing respects currency increments and fee caps and stops after a
 test('invalid fee rules and changed currencies never enable bulk submission', async t => {
     for (const config of [{ fees: {} }, { wallet: { ...walletRules, wallet_currency: 1 } }]) {
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], repriceService(() => assert.fail('No writes expected'), config));
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('Could not prepare'));
         assert.equal([...app.document.querySelectorAll('button')].find(b => b.textContent === 'Apply price changes').disabled, true);
@@ -2513,7 +2587,7 @@ test('non-commodity CS2 listings get price checks by exact name while automatic 
         assert.match(app.rows()[0].querySelector('td[title]').title, /Calculated price: HK\$3.00/);
         const requests = app.calls.length;
         assert.equal(app.calls.filter(call => call.url.startsWith('/market/orderbook')).length, mixed ? 2 : 1);
-        app.click('Select All');
+        toggleOrderSelection(app.document);
         app.click('Reprice selected');
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('listings ready'));
         assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /Instance-specific item; automatic repricing skipped/);
@@ -2523,7 +2597,30 @@ test('non-commodity CS2 listings get price checks by exact name while automatic 
     }
 });
 
-test('expanded order books follow Steam currency spacing, symbol placement, separators and precision', async t => {
+test('HKD metadata formats sell, buy, history, totals and repricing while preserving other currencies', async t => {
+    const currency = { eCurrency: 29, strSymbol: 'HK$', bSpaceForSymbol: true, bSuffixSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: '.', strThousandsSeparator: ',' };
+    const config = { loaderData: [JSON.stringify({ filterConfig: { currency } })], ssrElement: true };
+    const sell = entry('1', 329, { typical: 123405, type: 'Other' });
+    const other = entry('2', 100);
+    other.order.wallet_currency = 1;
+    const app = boot(t, '', [query('activelistings', [sell]), query('buyorders', [entry('3', 199), other])], pricingService(), 'en-US', { ...config, html: homeOrdersHTML(), pricing: true });
+    await waitFor(() => pricingDone(app));
+    const [listing, order, usd] = app.rows();
+    assert.equal(listing.cells[3].textContent, 'HK$ 3.29(HK$ 2.87)');
+    assert.match(listing.cells[3].title, /HK\$ 3\.00/);
+    assert.equal(listing.cells[4].textContent, 'HK$ 1,234.05');
+    assert.equal(order.cells[3].textContent, 'HK$ 1.99');
+    assert.equal(usd.cells[3].textContent, '$1.00');
+    toggleOrderSelection(app.document);
+    assert.match(app.document.querySelector('.see-totals').textContent, /Selected: HK\$ 3\.29 buyer pays \/ HK\$ 2\.87 you receive/);
+    app.click('Reprice selected');
+    await waitFor(() => app.document.querySelector('.see-reprice-dialog tbody tr'));
+    assert.equal(app.document.querySelector('.see-reprice-dialog tbody tr').cells[1].textContent, 'HK$ 3.29');
+    const history = boot(t, 'history', [pagedQuery('history', [historyEvent('1', Date.now())])], undefined, 'ru-RU', config);
+    assert.equal(history.document.querySelector('.see-history tbody tr').cells[3].textContent, 'HK$ 3.50');
+});
+
+test('orders and expanded order books follow Steam currency spacing, symbol placement, separators and precision', async t => {
     const formats = [
         { eCurrency: 29, strSymbol: 'HK$', bSpaceForSymbol: true, bSuffixSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: 'HK$ 1,234.00', expected: 'HK$ 1,234.05' },
         { eCurrency: 1, strSymbol: '$', bSpaceForSymbol: false, bSuffixSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: '$1,234.00', expected: '$1,234.05' },
@@ -2532,6 +2629,10 @@ test('expanded order books follow Steam currency spacing, symbol placement, sepa
         { eCurrency: 8, strSymbol: '¥', bSpaceForSymbol: true, bSuffixSymbol: false, bWholeUnitsOnly: true, strDecimalSymbol: '.', strThousandsSeparator: ',', sample: '¥ 1,234', expected: '¥ 1,234' }
     ];
     for (const format of formats) {
+        const item = entry('1', 123405);
+        item.listing.currencyid = String(2000 + format.eCurrency);
+        const orders = boot(t, 'activelistings', [query('activelistings', [item])], undefined, 'en-US', { loaderData: [{ filterConfig: { currency: format } }] });
+        assert.equal(orders.rows()[0].cells[3].firstChild.textContent, format.expected);
         const book = { ...bookData(123400), eCurrency: format.eCurrency };
         const html = nativeBook('sell', book).replaceAll('HK$1234.00', format.sample);
         const app = boot(t, 'listings/753/753-Sack%20of%20Gems', [], () => response({ data: { success: true, data: book } }), 'en-US', { html, loaderData: [{ filterConfig: { currency: format } }] });
@@ -2666,7 +2767,7 @@ test('item own listings reuse selection, filtering, sorting, totals and direct r
     app.click('Name');
     app.search('Sack');
     assert.equal(app.rows().length, 1);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
     app.click('Close');
@@ -2762,7 +2863,7 @@ test('item personal orders can mount from rendered navigation and remain scoped 
     }, 'en-US', { html: '<div><div style="--columns:max-content max-content 1fr"><button>Modify</button></div></div>', sessionCookie: false });
     await waitFor(() => app.rows().length === 2 && ![...app.document.querySelectorAll('button')].find(b => b.textContent === 'Refresh').disabled);
     assert.deepEqual(app.rows().map(r => r.dataset.id), ['1', '2']);
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Remove selected');
     await waitFor(() => app.rows().length === 0);
     assert.deepEqual(removed, [{ m: 'CancelSellListing', mp: ['1'] }, { m: 'CancelSellListing', mp: ['2'] }]);
@@ -2774,7 +2875,7 @@ test('zero publisher fees use Steam defaults and cancelled previews never write 
         writes++;
         return response({ data: { eResult: 1, eUpdateResult: 1 } });
     }, { fees: { steam_fee: { fee_rate: 0.05 }, publisher_fee: {} } }));
-    app.click('Select All');
+    toggleOrderSelection(app.document);
     app.click('Reprice selected');
     await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes('1 / 1 listings ready'));
     assert.match(app.document.querySelector('.see-reprice-dialog').textContent, /HK\$3.00HK\$3.00HK\$2.86Ready/);
@@ -2787,31 +2888,31 @@ test('zero publisher fees use Steam defaults and cancelled previews never write 
 
 test('Steam language detection supports SSR, legacy globals, page language and cookie fallback', t => {
     const cases = [
-        ['en-US', { ssrLanguage: 'schinese' }, '全选'],
-        ['zh-CN', { ssrLanguage: 'russian' }, 'Выбрать всё'],
-        ['zh-CN', { steamLanguage: 'german' }, 'Select All'],
-        ['en-US', { steamLanguage: 'russian' }, 'Выбрать всё'],
-        ['en-US', { localizationLanguages: [{ strLanguage: 'schinese' }] }, '全选'],
-        ['en-US', { ssrLanguage: 'russian', ssrElement: true }, 'Выбрать всё'],
-        ['', { cookieLanguage: 'russian' }, 'Выбрать всё'],
-        ['zh-Hans', {}, '全选'],
-        ['ru-RU', {}, 'Выбрать всё'],
-        ['', {}, 'Select All'],
-        ['zh-TW', {}, 'Select All']
+        ['en-US', { ssrLanguage: 'schinese' }, '选择所有符合筛选条件的物品'],
+        ['zh-CN', { ssrLanguage: 'russian' }, 'Выбрать все подходящие предметы'],
+        ['zh-CN', { steamLanguage: 'german' }, 'Select all matching items'],
+        ['en-US', { steamLanguage: 'russian' }, 'Выбрать все подходящие предметы'],
+        ['en-US', { localizationLanguages: [{ strLanguage: 'schinese' }] }, '选择所有符合筛选条件的物品'],
+        ['en-US', { ssrLanguage: 'russian', ssrElement: true }, 'Выбрать все подходящие предметы'],
+        ['', { cookieLanguage: 'russian' }, 'Выбрать все подходящие предметы'],
+        ['zh-Hans', {}, '选择所有符合筛选条件的物品'],
+        ['ru-RU', {}, 'Выбрать все подходящие предметы'],
+        ['', {}, 'Select all matching items'],
+        ['zh-TW', {}, 'Select all matching items']
     ];
     for (const [htmlLanguage, config, label] of cases) {
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1')])], undefined, htmlLanguage, config);
-        assert.ok(app.click(label));
+        assert.equal(app.document.querySelector('.see-orders thead input').getAttribute('aria-label'), label);
         assert.equal(app.rows().length, 1);
     }
     const parameter = boot(t, 'activelistings?l=schinese', [query('activelistings', [entry('1')])]);
-    assert.ok(parameter.click('全选'));
+    assert.equal(parameter.document.querySelector('.see-orders thead input').getAttribute('aria-label'), '选择所有符合筛选条件的物品');
 });
 
 test('localized market controls preserve item data and sort, filter and select correctly', t => {
     for (const [language, labels] of [
-        ['schinese', { select: '全选', name: '名称', remove: '下架选中物品', total: '挂单总金额', price: '通常价格', locale: 'zh-CN' }],
-        ['russian', { select: 'Выбрать всё', name: 'Название', remove: 'Снять выбранные', total: 'Общая сумма лотов', price: 'Обычная цена', locale: 'ru-RU' }]
+        ['schinese', { name: '名称', remove: '下架选中物品', total: '挂单总金额', price: '通常价格', locale: 'zh-CN' }],
+        ['russian', { name: 'Название', remove: 'Снять выбранные', total: 'Общая сумма лотов', price: 'Обычная цена', locale: 'ru-RU' }]
     ]) {
         const app = boot(t, 'activelistings', [query('activelistings', [entry('1', 329, { name: 'Select All' }), entry('2', 529, { name: 'Zebra' })])], undefined, 'en-US', { ssrLanguage: language });
         assert.equal(app.rows()[0].querySelector('a').textContent, 'Select All');
@@ -2820,7 +2921,7 @@ test('localized market controls preserve item data and sort, filter and select c
         assert.ok(app.click(labels.name));
         app.search('Zebra');
         assert.equal(app.rows().length, 1);
-        app.click(labels.select);
+        toggleOrderSelection(app.document);
         app.window.confirm = () => false;
         assert.equal(app.click(labels.remove).disabled, false);
         assert.equal(app.document.querySelectorAll('tbody input:checked').length, 1);
@@ -2854,8 +2955,8 @@ test('localized history search supports validation, progress and results without
 
 test('localized repricing uses the same native mutation payload and localized currency amounts', async t => {
     for (const [language, labels] of [
-        ['schinese', { select: '全选', reprice: '重新上架选中物品', ready: '项挂单可提交', apply: '提交改价', updated: '已更新 1 项挂单', locale: 'zh-CN', refresh: '刷新价格' }],
-        ['russian', { select: 'Выбрать всё', reprice: 'Изменить цены выбранных', ready: 'Готово лотов: 1 / 1', apply: 'Применить цены', updated: 'Обновлено лотов: 1', locale: 'ru-RU', refresh: 'Обновить цены' }]
+        ['schinese', { reprice: '重新上架选中物品', ready: '项挂单可提交', apply: '提交改价', updated: '已更新 1 项挂单', locale: 'zh-CN', refresh: '刷新价格' }],
+        ['russian', { reprice: 'Изменить цены выбранных', ready: 'Готово лотов: 1 / 1', apply: 'Применить цены', updated: 'Обновлено лотов: 1', locale: 'ru-RU', refresh: 'Обновить цены' }]
     ]) {
         let writes = 0;
         const app = boot(t, 'activelistings', [query('activelistings', [entry('9007199254740993123', 329, { type: 'Other' })])], repriceService(payload => {
@@ -2865,7 +2966,7 @@ test('localized repricing uses the same native mutation payload and localized cu
         }), 'en-US', { ssrLanguage: language });
         const formatted = new Intl.NumberFormat(labels.locale, { style: 'currency', currency: 'HKD' }).format(3.29);
         assert.ok(app.rows()[0].textContent.includes(formatted));
-        app.click(labels.select);
+        toggleOrderSelection(app.document);
         app.click(labels.reprice);
         await waitFor(() => app.document.querySelector('.see-reprice-dialog').textContent.includes(labels.ready));
         assert.doesNotMatch(app.document.querySelector('.see-reprice-dialog').textContent, /\{p\d+\}/);

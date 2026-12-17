@@ -4,7 +4,7 @@
 // @namespace          https://github.com/TinyKiecoo
 // @author             TinyKiecoo
 // @license            MIT
-// @version            7.9.1
+// @version            7.9.2
 // @description        Enhances the Steam Inventory and Steam Market.
 // @description:zh-CN  增强 Steam 库存、社区市场和交易报价。
 // @description:ru     Улучшает инвентарь, торговую площадку и предложения обмена Steam.
@@ -471,14 +471,6 @@
             'Reprice selected listings using your pricing algorithm and offset': [
                 '按设置的定价算法和价格偏移修改选中挂单',
                 'Изменить цены выбранных лотов с учётом алгоритма и смещения из настроек'
-            ],
-            'Select All': [
-                '全选',
-                'Выбрать всё'
-            ],
-            'Deselect All': [
-                '取消全选',
-                'Снять выделение'
             ],
             Refresh: [
                 '刷新',
@@ -1077,6 +1069,7 @@
     //#region Modern market
     function initializeModernMarket() {
         const currencyCodes = 'USD GBP EUR CHF RUB PLN BRL JPY NOK IDR MYR PHP SGD THB VND KRW TRY UAH MXN CAD AUD NZD CNY INR CLP PEN COP ZAR HKD TWD SAR AED SEK ARS ILS BYN KZT KWD QAR CRC UYU BGN HRK CZK DKK HUF RON'.split(' ');
+        const priceFormatters = new Map();
         const seed = readMarketSeed();
         const walletCurrency = seed.queries.find(q => q.queryKey[0] === 'CurrentUserWalletDetails')?.state.data?.currency_code || null;
         const sourceLocale = document.documentElement.lang || navigator.language || locale;
@@ -1214,13 +1207,10 @@
         }
 
         function money(value, currency = walletCurrency) {
-            const id = Number(currency) >= 2000 ? Number(currency) - 2000 : Number(currency);
-            const code = currencyCodes[id - 1];
-            if (!code) {
-                return `${(Number(value) / 100).toFixed(2)} (${currency})`;
+            if (!priceFormatters.has(currency)) {
+                priceFormatters.set(currency, marketPriceFormatter(currency));
             }
-            // Steam expresses even zero-decimal currencies in hundredths.
-            return new Intl.NumberFormat(locale, { style: 'currency', currency: code }).format(Number(value) / 100);
+            return priceFormatters.get(currency)(value);
         }
 
         function numberFromPrice(text) {
@@ -1733,8 +1723,6 @@
             state.all.indeterminate = count > 0 && count < rows.length;
             state.all.disabled = state.busy || !rows.length;
             state.remove.disabled = state.loading || state.busy || !state.selected.size;
-            state.select.disabled = state.busy || !rows.length;
-            state.deselect.disabled = state.busy || !state.selected.size;
             state.refresh.disabled = state.loading || state.busy;
             if (state.reprice) {
                 state.reprice.disabled = state.loading || state.busy || !state.selected.size;
@@ -2421,16 +2409,6 @@
                 state.pricingStatus = element('p', '', 'see-status see-price-status');
                 state.pricingStatus.setAttribute('aria-live', 'polite');
             }
-            const select = checked => {
-                if (checked) {
-                    matches(state).forEach(row => state.selected.add(row.id));
-                } else {
-                    state.selected.clear();
-                }
-                renderOrders(state);
-            };
-            state.select = button(t('Select All'), () => select(true), toolbar);
-            state.deselect = button(t('Deselect All'), () => select(false), toolbar);
             state.refresh = button(t('Refresh'), () => loadOrders(state, true), toolbar);
             toolbar.append(state.search);
             state.count = element('p', '', 'see-status');
@@ -2496,18 +2474,14 @@
             state.pageSize = 100;
             state.total = null;
             state.historyPages = new Map();
-            state.historyPaged = false;
             const pages = seedRows('history');
             pages.forEach(batch => {
-                if (batch.start % 25 === 0 && (!batch.more || batch.items.length % 25 === 0)) {
-                    state.historyPaged ||= batch.paged;
-                    if (batch.total != null) {
-                        state.total = batch.total;
-                    }
-                    // A native 50-row preview must not be mixed with a newer 100-row response.
-                    if (!batch.paged || !batch.more || batch.items.length >= state.pageSize) {
-                        cacheHistoryBatch(state, batch.start, batch.items, batch.more);
-                    }
+                if (batch.total != null) {
+                    state.total = batch.total;
+                }
+                // Show short SSR previews immediately, but never mix them with a newer page.
+                if (batch.start % state.pageSize === 0 && (batch.items.length === state.pageSize || !batch.more && batch.items.length < state.pageSize)) {
+                    cacheHistoryPage(state, batch.start / state.pageSize, batch.items, batch.more);
                 }
             });
             state.historyRequested = state.historyPages.size > 0;
@@ -2577,52 +2551,59 @@
             });
         }
 
-        function cacheHistoryBatch(state, start, events, more) {
-            if (!more && (events.length || start === 0)) {
-                state.total = start + events.length;
+        function cacheHistoryPage(state, page, events, more, signatures = new Set([JSON.stringify(events)])) {
+            if (!more && (events.length || page === 0)) {
+                state.total = page * state.pageSize + events.length;
             }
-            for (let offset = 0; offset < events.length || offset === 0; offset += 25) {
-                const slice = events.slice(offset, offset + 25);
-                state.historyPages.set((start + offset) / 25, { events: slice, signature: JSON.stringify(slice), more: offset + 25 < events.length || more });
-            }
+            const batch = { events, more, signatures };
+            state.historyPages.set(page, batch);
             // Keep browsing and date probes reusable without retaining an entire account history.
-            while (state.historyPages.size > 80) {
+            while (state.historyPages.size > 20) {
                 state.historyPages.delete(state.historyPages.keys().next().value);
             }
+            return batch;
         }
 
-        async function historyBatch(state, run, page) {
+        async function historyBatch(state, run, page, onPartial) {
             state.controller.signal.throwIfAborted();
             run.controller.signal.throwIfAborted();
             if (state.historyPages.has(page)) {
                 return state.historyPages.get(page);
             }
-            if (state.total != null && page * 25 >= state.total) {
+            const start = page * state.pageSize;
+            if (state.total != null && start >= state.total) {
                 return { events: [], more: false };
             }
-            await paceHistorySearch(state, run);
-            const start = state.historyPaged ? Math.floor(page / 4) * 100 : page * 25;
-            const count = state.historyPaged || start === 0 ? 100 : 25;
-            const data = await queryAction('QueryMyHistory', [start, count], state, run.controller.signal);
-            state.controller.signal.throwIfAborted();
-            run.controller.signal.throwIfAborted();
-            const batch = marketPage(data, start, 'rgEvents');
-            const events = batch.items;
-            if (events.length > count || batch.more && events.length % 25 !== 0) {
-                throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
-            }
-            for (let offset = 0; offset < events.length; offset += 25) {
-                const signature = JSON.stringify(events.slice(offset, offset + 25));
-                if ([...state.historyPages].some(([knownPage, cached]) => knownPage !== (start + offset) / 25 && cached.signature === signature)) {
+            const events = [];
+            const signatures = new Set();
+            let more;
+            do {
+                await paceHistorySearch(state, run);
+                // Only request a smaller remainder if Steam clamped the previous response.
+                const offset = start + events.length;
+                const count = state.pageSize - events.length;
+                const data = await queryAction('QueryMyHistory', [offset, count], state, run.controller.signal);
+                state.controller.signal.throwIfAborted();
+                run.controller.signal.throwIfAborted();
+                const batch = marketPage(data, offset, 'rgEvents');
+                if (batch.items.length > count) {
+                    throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
+                }
+                const signature = JSON.stringify(batch.items);
+                if (batch.items.length && (signatures.has(signature) || [...state.historyPages.values()].some(cached => cached.signatures.has(signature)))) {
                     throw new Error(t('Steam returned a duplicate or empty page. Please refresh and try again.'));
                 }
-            }
-            state.historyPaged ||= batch.paged;
-            if (batch.total != null) {
-                state.total = batch.total;
-            }
-            cacheHistoryBatch(state, start, events, batch.more);
-            return state.historyPages.get(page);
+                signatures.add(signature);
+                if (batch.total != null) {
+                    state.total = batch.total;
+                }
+                events.push(...batch.items);
+                more = batch.more;
+                if (more && events.length < state.pageSize) {
+                    onPartial?.(events);
+                }
+            } while (more && events.length < state.pageSize);
+            return cacheHistoryPage(state, page, events, more, signatures);
         }
 
         function historyEventRow(event) {
@@ -2703,7 +2684,7 @@
                 return !events.length || Number((useOldest ? events.at(-1) : events[0]).time_event) < before;
             };
             let low = 0;
-            let high = state.total == null ? 1 : Math.ceil(state.total / 25);
+            let high = state.total == null ? 1 : Math.ceil(state.total / state.pageSize);
             if (state.total == null) {
                 if (await isBefore(0)) {
                     return 0;
@@ -2712,7 +2693,7 @@
                 while (!await isBefore(high)) {
                     low = high + 1;
                     high *= 2;
-                    if (!Number.isSafeInteger(high * 25)) {
+                    if (!Number.isSafeInteger(high * state.pageSize)) {
                         throw new Error(t('Steam did not return valid market history. Please check that you are signed in.'));
                     }
                 }
@@ -2773,7 +2754,8 @@
                 }
                 const first = until == null ? 0 : await historyDateBound(state, run, until, true);
                 const last = since == null ? null : await historyDateBound(state, run, since, false);
-                run.target = last == null ? state.total == null ? null : Math.max(0, state.total - first * 25) : Math.max(0, last - first) * 25;
+                const end = last == null ? state.total : Math.min(last * state.pageSize, state.total ?? Infinity);
+                run.target = end == null ? null : Math.max(0, end - first * state.pageSize);
                 for (let page = first; last == null || page < last; page++) {
                     const batch = since == null && until == null ? await historyBatch(state, run, page) : await historySearchPage(state, run, page);
                     run.controller.signal.throwIfAborted();
@@ -2879,22 +2861,17 @@
             renderPager(state);
             const start = (page - 1) * state.pageSize;
             try {
-                const rows = [];
                 const run = { controller: state.controller };
-                let more;
-                do {
-                    const offset = start + rows.length;
-                    const batch = await historyBatch(state, run, offset / 25);
-                    rows.push(...batch.events.map(historyEventRow));
-                    more = batch.more;
+                const batch = await historyBatch(state, run, page - 1, events => {
                     if (!state.historyHasPage) {
-                        historyRows(state, rows);
+                        historyRows(state, events.map(historyEventRow));
                     }
-                    state.status.textContent = t('Loading page {p0}: {p1} records…', { p0: page, p1: rows.length });
-                } while (rows.length < state.pageSize && more);
+                    state.status.textContent = t('Loading page {p0}: {p1} records…', { p0: page, p1: events.length });
+                });
                 if (state.controller.signal.aborted) {
                     return;
                 }
+                const rows = batch.events.map(historyEventRow);
                 if (start && !rows.length) {
                     throw new Error(t('No records at this page. Try an earlier page.'));
                 }
@@ -3087,6 +3064,9 @@
         }
 
         function attachHomePanels(state, panels = homeOrderPanels()) {
+            // Steam unmounts both native panels when the account summary is collapsed.
+            // Keep our sibling mounted so expanding it restores filters and selection.
+            state.host.hidden = !panels.length;
             panels.forEach(panel => panel.node.setAttribute('data-see-native-market', ''));
             if (panels.length && panels[0].node.previousElementSibling !== state.host) {
                 panels[0].node.before(state.host);
@@ -3273,12 +3253,17 @@
             });
         }
 
-        function orderBookFormatter(template, currency) {
+        function marketPriceFormatter(currency, sampleText = '') {
             const id = Number(currency) >= 2000 ? Number(currency) - 2000 : Number(currency);
-            const format = marketLoaderData().map(data => data.filterConfig?.currency).find(format => Number(format?.eCurrency) === id);
-            const sample = template.cells[0].textContent.match(/^(.*?)(\d(?:[\d.,\p{Z}]*\d)?)(.*?)$/u);
+            const format = marketLoaderData().map(data => data.filterConfig?.currency).find(format => Number(format?.eCurrency) === id && typeof format.strSymbol === 'string');
+            const sample = sampleText.match(/^(.*?)(\d(?:[\d.,\p{Z}]*\d)?)(.*?)$/u);
             if (!format && !sample) {
-                return value => money(value, currency);
+                const code = currencyCodes[id - 1];
+                if (!code) {
+                    return value => `${(Number(value) / 100).toFixed(2)} (${currency})`;
+                }
+                const intl = new Intl.NumberFormat(locale, { style: 'currency', currency: code });
+                return value => intl.format(Number(value) / 100);
             }
             const decimal = sample?.[2].match(/([.,])(\d{1,2})$/);
             const digits = format ? format.bWholeUnitsOnly ? 0 : 2 : decimal?.[2].length || 0;
@@ -3323,7 +3308,7 @@
             const expanded = depth > nativeCount;
             summary?.toggleAttribute('data-see-book-summary-hidden', expanded);
             const template = nativeRows[0];
-            const formatPrice = orderBookFormatter(template, data.eCurrency);
+            const formatPrice = marketPriceFormatter(data.eCurrency, template.cells[0].textContent);
             const rows = levels.slice(nativeCount, depth).map(level => ({
                 key: `price:${level.price}`,
                 price: level.price,
