@@ -1,14 +1,17 @@
 # <img src="assets/icon.svg" width="32" align="center"> Steam Economy Enhancer Upgraded
 
+**English** | [简体中文](README.zh-CN.md) | [Русский](README.ru.md)
+
 An upgraded version of Steam Economy Enhancer for new market layout.  
 A free userscript to enhance your Steam Inventory, Steam Market and Steam Tradeoffers.
 
 It adds the following features to the Steam Market:
 
+*    Detect overpriced and underpriced items.
 *    Select items and remove or relist them at once.
-*    Sort and search items by name, price or date.
+*    Sort and search items by name, game, price or date.
 *    Total price for listings, as seller and buyer.
-*    Expand detailed information for orderbook.
+*    Expand detailed information for orderbooks.
 
 It adds the following features to the Steam Inventory:
 
@@ -22,7 +25,7 @@ It adds the following features to the Steam Inventory:
 
 It adds the following features to the Steam Tradeoffers:
 
-*    A summary of all items from both parties that includes total number of items, number of unique items and item count breakdown (how many of each item there are)
+*    A summary of all items from both parties that includes total number of items, number of unique items and item count breakdown (how many of each item there are).
 *    Select all items of the current page.
 *    Shows the lowest listed price for each inventory item.
 
